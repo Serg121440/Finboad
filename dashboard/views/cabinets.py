@@ -16,7 +16,8 @@ from pnl.tax import REGIMES, VAT_MODES, regime_from_marketplace
 from sync import runner
 
 KIND = {"ip": "ИП", "ooo": "ООО"}
-STREAM = {"products": "товары", "accruals": "начисления", "orders": "заказы", "ads": "реклама"}
+STREAM = {"products": "товары", "accruals": "начисления", "orders": "заказы", "ads": "реклама",
+          "tariffs": "тарифы комиссий"}
 NEW_ENTITY = "➕ Новое юрлицо…"
 RUN_NAMES = STREAM | {"report": "отчёт xlsx", "wb_report": "отчёт WB xlsx"}
 

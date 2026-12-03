@@ -115,19 +115,31 @@ class SellerClient:
                                 "category": str(it.get("description_category_id") or "")})
         return out
 
-    def net_prices(self) -> dict[str, float]:
-        """offer_id -> себестоимость из карточки (price.net_price), только заполненные."""
-        out, cursor = {}, ""
+    def price_items(self) -> list[dict]:
+        """Current product prices and commission tariffs, paginated by cursor."""
+        items, cursor, seen = [], "", set()
         while True:
             j = self.post("/v5/product/info/prices", {"filter": {"visibility": "ALL"},
                                                      "cursor": cursor, "limit": 1000})
-            for it in j.get("items") or []:
-                v = float((it.get("price") or {}).get("net_price") or 0)
-                if v > 0:
-                    out[str(it.get("offer_id"))] = v
+            page = j.get("items") or []
+            items.extend(page)
             cursor = j.get("cursor") or ""
-            if not cursor or not j.get("items"):
-                return out
+            if not cursor or not page:
+                return items
+            if cursor in seen:
+                raise OzonError("Повторился курсор в ответе /v5/product/info/prices")
+            seen.add(cursor)
+
+    def net_prices(self, *, items: list[dict] | None = None) -> dict[str, float]:
+        """offer_id -> себестоимость из карточки (price.net_price), только заполненные."""
+        if items is None:
+            items = self.price_items()
+        out = {}
+        for it in items:
+            v = _num((it.get("price") or {}).get("net_price"))
+            if v > 0:
+                out[str(it.get("offer_id"))] = v
+        return out
 
     # ── orders ───────────────────────────────────────────────────────────────
 

@@ -84,6 +84,17 @@ class Product(Base):
     __table_args__ = (UniqueConstraint("cabinet_id", "sku"),)
 
 
+class CommissionTariff(Base):
+    """Latest API tariff by Ozon offer_id or unambiguous WB subject name and sales model."""
+    __tablename__ = "fb_commission_tariff"
+
+    cabinet_id = Column(Integer, ForeignKey("fb_cabinet.id", ondelete="CASCADE"), primary_key=True)
+    target = Column(String(200), primary_key=True)
+    scheme = Column(String(12), primary_key=True)
+    percent = Column(Float, nullable=False)
+    fetched_at = Column(DateTime, nullable=False)
+
+
 class LedgerEntry(Base):
     __tablename__ = "fb_ledger"
 
