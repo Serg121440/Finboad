@@ -3,7 +3,6 @@
 import hashlib
 import hmac
 import json
-import logging
 import secrets
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -13,11 +12,11 @@ import re
 import pandas as pd
 import streamlit as st
 from sqlalchemy import func, select
-from sqlalchemy.exc import SQLAlchemyError
 
 from core import accounts, config
 from core.db import LEGACY_PROJECT, current_project, is_sqlite, project_scope, session
 from core.models import Cabinet, LedgerEntry, LegalEntity, ShareLink, SyncRun, now_msk
+from dashboard import signin
 from dashboard.theme import card
 from pnl.engine import compute, summarize, NO_SKU
 
@@ -146,51 +145,7 @@ def require_access() -> Access:
         st.session_state["owner_ok"] = True
         return Access(owner=True)
 
-    st.title("Finboard")
-    login_tab, register_tab = st.tabs(["Войти", "Регистрация"])
-    with login_tab, st.form("account_login", clear_on_submit=True):
-        login = st.text_input("Логин", max_chars=128)
-        password = st.text_input("Пароль", type="password", max_chars=256)
-        if st.form_submit_button("Войти", type="primary"):
-            account = accounts.authenticate(login, password)
-            if account is not None:
-                st.session_state["account_id"] = account.project_id
-                st.rerun()
-            st.error("Вход не выполнен. Проверьте логин и пароль или повторите попытку позже.")
-    with register_tab, st.form("account_register", clear_on_submit=True):
-        name = st.text_input("Название проекта", max_chars=100)
-        login = st.text_input("Логин", key="new_account_login", max_chars=128)
-        password = st.text_input("Пароль", type="password", key="new_account_password", max_chars=256,
-                                 help="От 12 символов.")
-        repeat = st.text_input("Повторите пароль", type="password", max_chars=256)
-        if st.form_submit_button("Создать проект", type="primary"):
-            if repeat != password:
-                st.error("Пароли должны совпадать.")
-            else:
-                try:
-                    account = accounts.register(login, password, name)
-                except ValueError as e:
-                    st.error(str(e))
-                except (SQLAlchemyError, OSError):
-                    logging.getLogger(__name__).exception("Registration could not create the workspace")
-                    st.error("Не удалось создать проект. Попробуйте позже.")
-                else:
-                    st.session_state["account_id"] = account.project_id
-                    st.rerun()
-    if config.OWNER_PASSWORD:
-        with st.expander("Вход в текущий проект"), st.form("login", clear_on_submit=True):
-            pwd = st.text_input("Пароль владельца", type="password")
-            if st.form_submit_button("Войти в текущий проект"):
-                if not hmac.compare_digest(pwd.encode(), config.OWNER_PASSWORD.encode()):
-                    st.error("Неверный пароль")
-                    st.stop()
-                st.session_state["owner_ok"] = True
-                st.session_state["set_owner_cookie"] = True
-                st.session_state.pop("logged_out", None)
-                st.rerun()
-    elif local_project and st.button("Открыть текущий проект SQLite"):
-        st.session_state["owner_ok"] = True
-        st.rerun()
+    signin.render(local_project)
     st.stop()
 
 
