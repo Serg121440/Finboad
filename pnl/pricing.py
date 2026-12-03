@@ -47,3 +47,8 @@ class PriceScenario:
             "Реклама": -price * self.drr,
             "Налоги и НДС": -price * self.tax_rate,
         }
+
+    def drr_limit(self, price: Decimal, margin: Decimal) -> Decimal:
+        """Maximum ad share at this price. A negative result means the target needs a higher price or lower costs."""
+        lines = self.breakdown(price)
+        return (sum(lines.values()) - lines["Реклама"]) / price - margin
