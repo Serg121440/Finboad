@@ -13,7 +13,7 @@ def render():
     if not acc.platform_admin:
         st.stop()
     st.title("Проекты и пользователи")
-    rows = project_access.registry(acc.account_id)
+    rows = project_access.registry(acc.admin_actor)
     query = st.text_input("Поиск по логину или проекту").strip().casefold()
     found = [(account, plan) for account, plan in rows
              if query in account.login.casefold() or query in account.project_name.casefold()]
@@ -39,8 +39,8 @@ def render():
         st.caption("При блокировке действующий вход завершится при следующем действии в Finboard.")
         blocked = bool(account.blocked_at)
         if st.button("Разблокировать" if blocked else "Заблокировать",
-                     key=f"block_{account.id}", disabled=account.id == acc.account_id):
-            project_access.set_blocked(acc.account_id, account.id, not blocked)
+                     key=f"block_{account.id}", disabled=account.id == acc.admin_actor):
+            project_access.set_blocked(acc.admin_actor, account.id, not blocked)
             st.rerun()
     with billing.container(border=True):
         st.subheader("Доступ по подписке")
@@ -53,5 +53,5 @@ def render():
                 if save and until is None:
                     st.error("Укажите дату окончания доступа.")
                 else:
-                    project_access.set_paid_until(acc.account_id, account.id, until if save else None)
+                    project_access.set_paid_until(acc.admin_actor, account.id, until if save else None)
                     st.rerun()

@@ -1,4 +1,5 @@
-from datetime import date
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
 from threading import Event
 
 import pytest
@@ -129,7 +130,8 @@ with project_scope({a.project_id!r}):
 
 def test_team_permissions_and_cache_are_scoped_to_the_current_grants(projects_db):
     owner = accounts.register("owner", PASSWORD, "Seller")
-    member = accounts.register("member", PASSWORD, "Colleague")
+    email = "member@example.test"
+    member = accounts.register(email, PASSWORD, "Colleague")
     with db.project_scope(owner.project_id):
         visible, private = _cabinet("Visible cabinet"), _cabinet("Private cabinet")
         with db.session() as s:
@@ -146,16 +148,24 @@ def test_team_permissions_and_cache_are_scoped_to_the_current_grants(projects_db
         calc(DAY, DAY, (visible,))
 
     with pytest.raises(PermissionError):
-        project_access.invite(owner.project_id, member.project_id, "member", None, upload=True, settings=True)
+        project_access.invite(owner.project_id, member.project_id, None, upload=True, settings=True)
     with pytest.raises(ValueError):
-        project_access.invite(owner.project_id, owner.project_id, "member", [visible], upload=True, settings=True)
-    project_access.invite(owner.project_id, owner.project_id, "member", [visible], upload=True, settings=False)
+        project_access.invite(owner.project_id, owner.project_id, [visible], upload=True, settings=True)
+    invite_id, token = project_access.invite(owner.project_id, owner.project_id, [visible], upload=False, settings=False,
+                                            display_name="Team Member")
+    with pytest.raises(ValueError):
+        project_access.update_invite(member.project_id, member.project_id, invite_id, None,
+                                     upload=True, settings=True)
+    project_access.update_invite(owner.project_id, owner.project_id, invite_id, [visible], upload=True, settings=False)
     assert project_access.for_account(member.project_id, owner.project_id) is None
     with pytest.raises(ValueError):
-        project_access.accept(owner.project_id, owner.project_id)
-    project_access.accept(owner.project_id, member.project_id)
+        project_access.accept_invite(token, owner.project_id)
+    project_access.accept_invite(token, member.project_id)
+    with pytest.raises(ValueError):
+        project_access.accept_invite(token, member.project_id)
     grant = project_access.for_account(member.project_id, owner.project_id).membership
     assert grant.upload and not grant.settings
+    assert grant.display_name == "Team Member"
     assert project_access.permitted_cabinets(grant) == [visible]
     with db.project_scope(owner.project_id, (visible,)):
         assert load(DAY, DAY, [visible, private]).ledger["amount"].tolist() == [500]
@@ -172,11 +182,12 @@ def test_team_permissions_and_cache_are_scoped_to_the_current_grants(projects_db
 
 def test_cabinet_reuse_does_not_inherit_grants(projects_db):
     owner = accounts.register("owner", PASSWORD, "Seller")
-    member = accounts.register("member", PASSWORD, "Colleague")
+    email = "member@example.test"
+    member = accounts.register(email, PASSWORD, "Colleague")
     with db.project_scope(owner.project_id):
         cid = _cabinet("Old cabinet")
-    project_access.invite(owner.project_id, owner.project_id, "member", [cid], upload=False, settings=False)
-    project_access.accept(owner.project_id, member.project_id)
+    _, token = project_access.invite(owner.project_id, owner.project_id, [cid], upload=False, settings=False)
+    project_access.accept_invite(token, member.project_id)
     grant = project_access.for_account(member.project_id, owner.project_id).membership
     with db.project_scope(owner.project_id), db.session() as s:
         s.delete(s.get(Cabinet, cid))
@@ -204,18 +215,17 @@ def test_admin_can_block_and_restore_an_account_without_reviving_old_sessions(pr
 
 
 def test_trial_and_paid_access_apply_to_owners_members_links_and_sync(projects_db, monkeypatch):
-    from datetime import datetime
-
     monkeypatch.setattr(project_access, "now_msk", lambda: datetime(2026, 11, 12))
     monkeypatch.setattr(accounts, "now_msk", project_access.now_msk)
     admin = accounts.register("admin", PASSWORD, "Admin")
     monkeypatch.setattr(config, "PLATFORM_ADMIN_ACCOUNT_ID", admin.project_id)
     monkeypatch.setattr(config, "TRIAL_DAYS", 7)
     owner = accounts.register("owner", PASSWORD, "Seller")
-    member = accounts.register("member", PASSWORD, "Colleague")
+    email = "member@example.test"
+    member = accounts.register(email, PASSWORD, "Colleague")
     assert project_access.project(owner.project_id).plan == project_access.Plan("trial", date(2026, 11, 18))
-    project_access.invite(owner.project_id, owner.project_id, "member", None, upload=False, settings=False)
-    project_access.accept(owner.project_id, member.project_id)
+    _, token = project_access.invite(owner.project_id, owner.project_id, None, upload=False, settings=False)
+    project_access.accept_invite(token, member.project_id)
     with db.project_scope(owner.project_id), db.session() as s:
         s.add(ShareLink(token_hash=hash_token("paid-project-link")))
     with pytest.raises(PermissionError):
@@ -242,3 +252,113 @@ def test_existing_registry_migrates_without_requiring_new_logins(projects_db):
     db.init_db()
     assert accounts.authenticate("owner", PASSWORD) == owner
     assert project_access.project(owner.project_id).plan == project_access.Plan()
+
+
+def test_environment_admin_signs_in_without_a_registered_account(projects_db, monkeypatch):
+    monkeypatch.setattr(config, "ADMIN_LOGIN", "store-admin")
+    monkeypatch.setattr(config, "ADMIN_PASSWORD", "long-test-admin-password")
+    monkeypatch.setattr(config, "OWNER_PASSWORD", "legacy-owner")
+    assert accounts.authenticate_admin("store-admin", "legacy-owner") is None
+    monkeypatch.setattr(config, "OWNER_PASSWORD", "")
+    view = AppTest.from_string("""
+import streamlit as st
+from dashboard.common import require_access
+acc = require_access()
+st.write(acc.admin_actor)
+assert acc.platform_admin and not acc.owner and not acc.can_upload and not acc.project_active
+""").run()
+    view.text_input[0].set_value("store-admin")
+    view.text_input[1].set_value("long-test-admin-password")
+    view.button[0].click().run()
+    assert not view.exception
+    assert view.markdown[0].value == accounts.ENV_ADMIN
+    assert project_access.registry(accounts.ENV_ADMIN) == []
+    monkeypatch.setattr(config, "ADMIN_PASSWORD", "rotated-test-admin-password")
+    view.run()
+    assert any(field.label == "Логин" for field in view.text_input)
+
+
+def test_invitation_links_share_five_places(projects_db, monkeypatch):
+    today = datetime(2026, 11, 12)
+    monkeypatch.setattr(project_access, "now_msk", lambda: today)
+    project = db.LEGACY_PROJECT
+
+    def invite():
+        return project_access.invite(project, None, None, upload=False, settings=False)
+
+    links = [invite() for _ in range(project_access.TEAM_LIMIT)]
+    with pytest.raises(ValueError, match="до пяти"):
+        invite()
+    member = accounts.register("member0", PASSWORD, "Colleague")
+    assert project_access.accept_invite(links[0][1], member.project_id) == project
+    with pytest.raises(ValueError, match="до пяти"):
+        invite()
+    with pytest.raises(ValueError, match="уже в команде"):
+        project_access.accept_invite(links[1][1], member.project_id)
+    project_access.revoke_invite(project, None, links[1][0])
+    with pytest.raises(ValueError, match="отозвано"):
+        project_access.accept_invite(links[1][1], member.project_id)
+    _, last_token = invite()
+    assert len(project_access.team(project, None)) == 5
+    monkeypatch.setattr(project_access, "now_msk",
+                        lambda: today + timedelta(days=project_access.INVITATION_DAYS))
+    with pytest.raises(ValueError, match="истекло"):
+        project_access.accept_invite(last_token, member.project_id)
+    invite()
+    assert len(project_access.team(project, None)) == 2
+
+
+def test_concurrent_invitations_cannot_take_the_same_last_place(projects_db):
+    def invite(i):
+        try:
+            project_access.invite(db.LEGACY_PROJECT, None, None, upload=False, settings=False,
+                                  display_name=f"Member {i}")
+        except ValueError as exc:
+            assert "до пяти" in str(exc)
+            return False
+        return True
+
+    for i in range(4):
+        assert invite(i)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sum(pool.map(invite, (4, 5))) == 1
+    assert len(project_access.team(db.LEGACY_PROJECT, None)) == 5
+
+
+def test_link_invite_from_registration_to_the_allowed_project(projects_db, monkeypatch):
+    monkeypatch.setattr(config, "OWNER_PASSWORD", "")
+    owner = accounts.register("owner", PASSWORD, "Seller")
+    with db.project_scope(owner.project_id):
+        granted = _cabinet("Granted")
+        _cabinet("Private")
+    owner_view = AppTest.from_string(f"""
+import streamlit as st
+from core import db
+from dashboard.common import Access
+from dashboard.views import team
+project = {owner.project_id!r}
+st.session_state["access"] = Access(owner=True, project_id=project, account_id=project)
+with db.project_scope(project):
+    team.render()
+""").run()
+    owner_view.multiselect(key="invite_ids").set_value([granted])
+    owner_view.selectbox(key="invite_role_False").set_value((True, False))
+    next(button for button in owner_view.button if button.label == "Создать ссылку").click().run()
+    assert not owner_view.exception
+    _, token = owner_view.session_state["team_invite_link"]
+    assert owner_view.code[0].value.endswith(f"?invite={token}")
+
+    view = AppTest.from_file("../dashboard/app.py")
+    view.query_params["invite"] = token
+    view.run()
+    view.text_input(key="new_account_login").set_value("colleague")
+    view.text_input(key="new_account_password").set_value(PASSWORD)
+    next(field for field in view.text_input if field.label == "Повторите пароль").set_value(PASSWORD)
+    next(button for button in view.button if button.label == "Зарегистрироваться").click().run()
+    assert not view.exception
+    view.button(key="accept_team_invite").click().run()
+    assert not view.exception
+    member_access = view.session_state["access"]
+    assert member_access.project_id == owner.project_id and member_access.cabinet_ids == [granted]
+    assert member_access.can_upload and not member_access.can_manage_settings
+    assert "invite" not in view.query_params
