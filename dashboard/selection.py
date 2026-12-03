@@ -7,6 +7,7 @@ from typing import Callable
 import pandas as pd
 import streamlit as st
 
+from dashboard.common import project_bound
 from dashboard.xlsx import MIME
 
 COMPARE_MAX = 4
@@ -45,6 +46,7 @@ def compare_frame(sel: pd.DataFrame, label: str = "Артикул") -> pd.DataFr
 
 
 @st.dialog("Сравнение товаров", width="large")
+@project_bound
 def compare_dialog(frame: pd.DataFrame):
     st.dataframe(frame, use_container_width=True, height=min(35 * (len(frame) + 1) + 3, 700))
 

@@ -3,16 +3,20 @@
 import hashlib
 import hmac
 import json
+import logging
 import secrets
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from functools import wraps
+import re
 
 import pandas as pd
 import streamlit as st
 from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 
-from core import config
-from core.db import session
+from core import accounts, config
+from core.db import LEGACY_PROJECT, current_project, is_sqlite, project_scope, session
 from core.models import Cabinet, LedgerEntry, LegalEntity, ShareLink, SyncRun, now_msk
 from dashboard.theme import card
 from pnl.engine import compute, summarize, NO_SKU
@@ -49,6 +53,8 @@ class Access:
     cabinet_ids: list[int] = field(default_factory=list)   # [] = all
     hide_cogs: bool = False
     label: str = ""
+    project_id: str = LEGACY_PROJECT
+    project_name: str = "Текущий проект"
 
 
 def hash_token(token: str) -> str:
@@ -59,8 +65,15 @@ def new_share_token() -> str:
     return secrets.token_urlsafe(24)
 
 
-def _share_access(token: str) -> Access | None:
-    with session() as s:
+def _share_access(token: str, project: str) -> Access | None:
+    if project == LEGACY_PROJECT:
+        project_name = "Текущий проект"
+    else:
+        account = accounts.identity(project) if re.fullmatch(r"[0-9a-f]{32}", project) else None
+        if account is None:
+            return None
+        project_name = account.name
+    with project_scope(project), session() as s:
         link = s.scalars(select(ShareLink).where(ShareLink.token_hash == hash_token(token))).first()
         if not link or link.revoked or (link.expires_at and link.expires_at < now_msk()):
             return None
@@ -69,7 +82,8 @@ def _share_access(token: str) -> Access | None:
             link.last_used_at = now_msk()
             st.session_state["share_seen"] = True
         return Access(owner=False, cabinet_ids=json.loads(link.cabinet_ids or "[]"),
-                      hide_cogs=bool(link.hide_cogs), label=link.label or "")
+                      hide_cogs=bool(link.hide_cogs), label=link.label or "",
+                      project_id=project, project_name=project_name)
 
 
 OWNER_COOKIE = "fb_owner"
@@ -98,43 +112,103 @@ def remember_login() -> None:
 
 
 def logout() -> None:
-    _cookie_script("", 0)
-    st.session_state.pop("owner_ok", None)
+    if st.session_state.get("owner_ok"):
+        _cookie_script("", 0)
+    st.session_state.clear()
     st.session_state["logged_out"] = True
 
 
 def require_access() -> Access:
-    """Owner login by password (remembered in a cookie for 30 days),
-    or read-only access by ?share=<token>."""
-    token = st.query_params.get("share") or st.session_state.get("share_token")
+    """Resolve access from an account, a share link, or the existing owner's sign-in."""
+    query_token = st.query_params.get("share")
+    if query_token:
+        st.session_state["share_token"] = query_token
+        st.session_state["share_project"] = st.query_params.get("project") or LEGACY_PROJECT
+    token = st.session_state.get("share_token")
     if token:
-        st.session_state["share_token"] = token
-        acc = _share_access(token)
+        acc = _share_access(token, st.session_state.get("share_project", LEGACY_PROJECT))
         if acc is None:
             st.error("Ссылка недействительна: срок истёк или доступ отозван.")
             st.stop()
         return acc
-    if not config.OWNER_PASSWORD or st.session_state.get("owner_ok"):
+    account_id = st.session_state.get("account_id")
+    if account_id:
+        account = accounts.identity(account_id)
+        if account is not None:
+            return Access(owner=True, project_id=account.project_id, project_name=account.name)
+        st.session_state.pop("account_id", None)
+    local_project = is_sqlite() and st.get_option("server.address") in ("127.0.0.1", "::1", "localhost")
+    if st.session_state.get("owner_ok") and (config.OWNER_PASSWORD or local_project):
         return Access(owner=True)
     cookie = st.context.cookies.get(OWNER_COOKIE, "")
-    if cookie and not st.session_state.get("logged_out") and hmac.compare_digest(cookie, _owner_token()):
+    if (config.OWNER_PASSWORD and cookie and not st.session_state.get("logged_out")
+            and hmac.compare_digest(cookie.encode(), _owner_token().encode())):
         st.session_state["owner_ok"] = True
         return Access(owner=True)
+
     st.title("Finboard")
-    with st.form("login"):
-        pwd = st.text_input("Пароль владельца", type="password")
+    login_tab, register_tab = st.tabs(["Войти", "Регистрация"])
+    with login_tab, st.form("account_login", clear_on_submit=True):
+        login = st.text_input("Логин", max_chars=128)
+        password = st.text_input("Пароль", type="password", max_chars=256)
         if st.form_submit_button("Войти", type="primary"):
-            if hmac.compare_digest(pwd, config.OWNER_PASSWORD):
+            account = accounts.authenticate(login, password)
+            if account is not None:
+                st.session_state["account_id"] = account.project_id
+                st.rerun()
+            st.error("Вход не выполнен. Проверьте логин и пароль или повторите попытку позже.")
+    with register_tab, st.form("account_register", clear_on_submit=True):
+        name = st.text_input("Название проекта", max_chars=100)
+        login = st.text_input("Логин", key="new_account_login", max_chars=128)
+        password = st.text_input("Пароль", type="password", key="new_account_password", max_chars=256,
+                                 help="От 12 символов.")
+        repeat = st.text_input("Повторите пароль", type="password", max_chars=256)
+        if st.form_submit_button("Создать проект", type="primary"):
+            if repeat != password:
+                st.error("Пароли должны совпадать.")
+            else:
+                try:
+                    account = accounts.register(login, password, name)
+                except ValueError as e:
+                    st.error(str(e))
+                except (SQLAlchemyError, OSError):
+                    logging.getLogger(__name__).exception("Registration could not create the workspace")
+                    st.error("Не удалось создать проект. Попробуйте позже.")
+                else:
+                    st.session_state["account_id"] = account.project_id
+                    st.rerun()
+    if config.OWNER_PASSWORD:
+        with st.expander("Вход в текущий проект"), st.form("login", clear_on_submit=True):
+            pwd = st.text_input("Пароль владельца", type="password")
+            if st.form_submit_button("Войти в текущий проект"):
+                if not hmac.compare_digest(pwd.encode(), config.OWNER_PASSWORD.encode()):
+                    st.error("Неверный пароль")
+                    st.stop()
                 st.session_state["owner_ok"] = True
                 st.session_state["set_owner_cookie"] = True
                 st.session_state.pop("logged_out", None)
                 st.rerun()
-            st.error("Неверный пароль")
+    elif local_project and st.button("Открыть текущий проект SQLite"):
+        st.session_state["owner_ok"] = True
+        st.rerun()
     st.stop()
 
 
 def access() -> Access:
     return st.session_state["access"]
+
+
+def project_bound(function):
+    """Bind Streamlit dialogs and fragments, which can run without the page wrapper."""
+    @wraps(function)
+    def run(*args, **kwargs):
+        acc = require_access()
+        if acc != st.session_state.get("access"):
+            st.rerun(scope="app")
+        with project_scope(acc.project_id):
+            return function(*args, **kwargs)
+
+    return run
 
 
 # ── reference data ───────────────────────────────────────────────────────────
@@ -284,6 +358,7 @@ def missing_days(intervals: list[tuple[date, date]], d0: date, d1: date) -> int:
 
 
 @st.fragment(run_every=5)
+@project_bound
 def _load_status(ids: list[int]):
     """While a load runs, poll it; when it finishes, recalculate the whole page."""
     from sync import runner
@@ -383,7 +458,27 @@ def plural(n: int, one: str, few: str, many: str) -> str:
 
 # ── calculation (cached) ─────────────────────────────────────────────────────
 
-@st.cache_data(ttl=300, max_entries=6, show_spinner="Загружаю данные…")
+def _project_cache(**options):
+    """Give every cached result an explicit project key, including callers with no version."""
+    def decorate(function):
+        def compute_in(project, *args, **kwargs):
+            with project_scope(project):
+                return function(*args, **kwargs)
+
+        compute_in.__qualname__ = function.__qualname__
+        cached = st.cache_data(**options)(compute_in)
+
+        @wraps(function)
+        def run(*args, **kwargs):
+            return cached(current_project(), *args, **kwargs)
+
+        run.clear = cached.clear
+        return run
+
+    return decorate
+
+
+@_project_cache(ttl=300, max_entries=6, show_spinner="Загружаю данные…")
 def loaded(date_from: date, date_to: date, cabinet_ids: tuple[int, ...], version: str = ""):
     """The raw data (pnl.data.load: the period plus the year before it) read once for every view of the
     period: the P&L, the day-by-day charts and each product card. Before, each of them and every new
@@ -392,13 +487,13 @@ def loaded(date_from: date, date_to: date, cabinet_ids: tuple[int, ...], version
     return load(date_from, date_to, list(cabinet_ids))
 
 
-@st.cache_data(ttl=300, show_spinner="Считаю…")
+@_project_cache(ttl=300, show_spinner="Считаю…")
 def calc(date_from: date, date_to: date, cabinet_ids: tuple[int, ...], version: str = ""):
     """version changes whenever a load finishes, so new data is never hidden by the cache."""
     return compute(loaded(date_from, date_to, cabinet_ids, version))
 
 
-@st.cache_data(ttl=300, show_spinner="Считаю по дням…")
+@_project_cache(ttl=300, show_spinner="Считаю по дням…")
 def daily_for(date_from: date, date_to: date, cabinet_ids: tuple[int, ...], cabinet_id: int, sku: str,
               version: str = "") -> pd.DataFrame:
     """One product by day (pnl.engine.daily) for its card, from the data already read for the page."""
@@ -406,21 +501,21 @@ def daily_for(date_from: date, date_to: date, cabinet_ids: tuple[int, ...], cabi
     return daily(loaded(date_from, date_to, cabinet_ids, version), cabinet_id, sku)
 
 
-@st.cache_data(ttl=300, show_spinner="Считаю по дням…")
+@_project_cache(ttl=300, show_spinner="Считаю по дням…")
 def daily_totals_for(date_from: date, date_to: date, cabinet_ids: tuple[int, ...], version: str = "") -> pd.DataFrame:
     """All products of the cabinets by day (pnl.engine.daily_totals): orders and ads."""
     from pnl.engine import daily_totals
     return daily_totals(loaded(date_from, date_to, cabinet_ids, version))
 
 
-@st.cache_data(ttl=300, show_spinner="Считаю по дням…")
+@_project_cache(ttl=300, show_spinner="Считаю по дням…")
 def daily_results_for(date_from: date, date_to: date, cabinet_ids: tuple[int, ...], version: str = "") -> pd.DataFrame:
     """Each cabinet by day (pnl.engine.daily_results): money lines and the result before taxes."""
     from pnl.engine import daily_results
     return daily_results(loaded(date_from, date_to, cabinet_ids, version))
 
 
-@st.cache_data(ttl=300, show_spinner="Считаю рекламу по дням…")
+@_project_cache(ttl=300, show_spinner="Считаю рекламу по дням…")
 def ads_daily_for(date_from: date, date_to: date, cabinet_ids: tuple[int, ...], version: str = "") -> pd.DataFrame:
     """Ads and orders per cabinet, day and product (pnl.engine.ads_daily)."""
     from pnl.engine import ads_daily

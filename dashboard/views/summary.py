@@ -7,6 +7,7 @@ from dashboard.common import (
     MP_NAMES, Filters, daily_results_for, data_version, num, pct, result_for, rub, period_filters, summarize,
 )
 from dashboard.quality import attention_issues, quality_block, status_line
+from dashboard.nav import can_go, go
 from dashboard.theme import tree_table
 from pnl.categories import CATEGORIES
 from pnl.engine import DETAIL_LINES
@@ -181,7 +182,15 @@ def render():
     st.title("Финансовый результат")
     f = period_filters()
     if f is None:
-        st.info("Кабинетов пока нет. Добавьте кабинет на странице «Кабинеты и налоги» — данные загрузятся по API.")
+        if can_go("cabinets"):
+            st.info("Проект готов. Подключите кабинет Ozon или WB либо загрузите отчёт из файла.")
+            api, report = st.columns(2)
+            if api.button("Подключить кабинет", type="primary"):
+                go("cabinets")
+            if report.button("Загрузить отчёт"):
+                go("uploads")
+        else:
+            st.info("По этой ссылке пока нет доступных кабинетов.")
         return
     res = result_for(f)
     facts, orders, fixed = res.facts, res.orders, res.fixed

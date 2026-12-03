@@ -75,9 +75,11 @@ def test_price_controls_read_wb_tariffs_with_numpy_cabinet_id(monkeypatch):
 import numpy as np
 import streamlit as st
 from types import SimpleNamespace
+from core.db import LEGACY_PROJECT, project_scope
 from dashboard.views.pricing import _commission_inputs
 row = SimpleNamespace(cabinet_id=np.int64(1), marketplace="wb", revenue=1000, commission=-170, acquiring=-20)
-commission, acquiring = _commission_inputs(row, "Гири", "test")
+with project_scope(LEGACY_PROJECT):
+    commission, acquiring = _commission_inputs(row, "Гири", "test")
 st.text(f"{commission:.2f} + {acquiring:.2f}")
 """).run()
     assert not view.exception

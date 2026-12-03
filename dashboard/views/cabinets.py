@@ -154,8 +154,8 @@ def _key_fields(mp: str, prefix: str, current: dict | None = None) -> dict:
     return {k: (v.strip() if v and v.strip() else current.get(k, "")) for k, v in keys.items()}
 
 
-def _new_cabinet_form(entities: dict):
-    with st.expander("➕ Подключить кабинет", expanded=False):
+def _new_cabinet_form(entities: dict, *, expanded: bool):
+    with st.expander("Подключить кабинет", expanded=expanded):
         mp = st.radio("Маркетплейс", ["ozon", "wb"], format_func=MP_NAMES.get, horizontal=True, key="new_mp")
         c1, c2, c3 = st.columns([2, 2, 1])
         name = c1.text_input("Название кабинета", placeholder="Perfetto ООО", key="new_name")
@@ -329,4 +329,4 @@ def render():
                "14 дней перечитываются, потому что маркетплейс задним числом поправляет начисления.")
     for c in cabs:
         _cabinet_card(c, entities)
-    _new_cabinet_form(entities)
+    _new_cabinet_form(entities, expanded=not cabs)

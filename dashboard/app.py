@@ -12,10 +12,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import streamlit as st
 
-from core.db import DatabaseUnavailable, init_db, is_sqlite
+from core.db import DatabaseUnavailable, LEGACY_PROJECT, init_db, is_sqlite, project_scope
 from core import config
 from dashboard.common import logout, remember_login, require_access
-from dashboard.nav import PAGES
 from dashboard.theme import inject_css, theme_toggle_sidebar
 from dashboard.views import (
     access as access_view, ads, cabinets, cogs, fixed, pnl_months, products, summary, tools, uploads,
@@ -50,27 +49,37 @@ except DatabaseUnavailable as e:
 
 inject_css()
 acc = require_access()
+previous_access = st.session_state.get("access")
+if previous_access and previous_access != acc:
+    auth_keys = {"account_id", "owner_ok", "set_owner_cookie", "logged_out", "share_token",
+                 "share_project", "share_seen"}
+    for key in list(st.session_state):
+        if key not in auth_keys:
+            del st.session_state[key]
 st.session_state["access"] = acc
 remember_login()
 
 st.logo(str(STATIC / "logo.svg"), size="large", icon_image=str(STATIC / "logo_icon.svg"))
 with st.sidebar:
+    st.text(acc.project_name)
     if acc.owner and is_sqlite():
         st.caption("⚠️ Локальная база SQLite (DATABASE_URL не задан)")
     if not acc.owner:
         st.caption(f"Просмотр по ссылке{': ' + acc.label if acc.label else ''}")
-    elif config.OWNER_PASSWORD and st.button("Выйти", key="logout"):
+    elif st.button("Выйти", key="logout"):
         logout()
+        if acc.project_id != LEGACY_PROJECT or not config.OWNER_PASSWORD:
+            st.rerun()
         st.info("Вы вышли. Обновите страницу, чтобы войти снова.")
         st.stop()
 theme_toggle_sidebar()
 
-PAGES.clear()
+page_by_path = {}
 
 
 def _page(fn, **kw):
     """st.Page that other reports can open by its url_path (dashboard.nav.go)."""
-    PAGES[kw["url_path"]] = p = st.Page(fn, **kw)
+    page_by_path[kw["url_path"]] = p = st.Page(fn, **kw)
     return p
 
 
@@ -95,4 +104,6 @@ if acc.owner:
         _page(tools.render, title="Инструменты", icon=":material/construction:", url_path="tools"),
     ]
 
-st.navigation(pages, position="sidebar").run()
+st.session_state["_pages"] = page_by_path
+with project_scope(acc.project_id):
+    st.navigation(pages, position="sidebar").run()

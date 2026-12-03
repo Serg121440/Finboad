@@ -6,7 +6,7 @@ import pandas as pd
 import streamlit as st
 
 from dashboard.common import (
-    MP_NAMES, Filters, ads_daily_for, data_version, pct, result_for, rub, period_filters, summarize,
+    MP_NAMES, Filters, ads_daily_for, data_version, pct, project_bound, result_for, rub, period_filters, summarize,
     with_names,
 )
 from dashboard import selection
@@ -104,6 +104,7 @@ def _signals_block(items: list[dict]):
 
 
 @st.dialog("Товар", width="large")
+@project_bound
 def _product_dialog(row: dict, daily: pd.DataFrame, limit: float):
     st.markdown(f"**{row['name'] or row['sku']}**")
     st.caption(f"{row['cabinet']} · артикул {row['article'] or '—'} · SKU {row['sku']}")
@@ -120,6 +121,7 @@ def _product_dialog(row: dict, daily: pd.DataFrame, limit: float):
 
 
 @st.fragment
+@project_bound
 def _table(g: pd.DataFrame, limit: float, daily: pd.DataFrame):
     """A fragment: a click on a row or another selection reruns only the table, not the whole page."""
     m = picks(g, limit)

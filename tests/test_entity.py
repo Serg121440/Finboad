@@ -1,6 +1,7 @@
 """Legal entity from Ozon seller info."""
 
 import threading
+from contextvars import copy_context
 
 from sqlalchemy import delete, select
 
@@ -30,7 +31,7 @@ def _cabinets(n):
 
 def test_cabinets_of_one_company_share_one_entity():
     ids = _cabinets(4)
-    threads = [threading.Thread(target=runner.ensure_entity, args=(i, FakeSeller())) for i in ids]
+    threads = [threading.Thread(target=copy_context().run, args=(runner.ensure_entity, i, FakeSeller())) for i in ids]
     for t in threads:
         t.start()
     for t in threads:
