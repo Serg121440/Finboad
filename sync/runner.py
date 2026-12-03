@@ -13,7 +13,7 @@ from datetime import date, datetime, timedelta
 
 from sqlalchemy import select
 
-from core.accounts import registered_projects
+from core.project_access import active_projects
 from core.crypto import decrypt
 from core.db import LEGACY_PROJECT, current_project, project_scope, session
 from core.models import Cabinet, LegalEntity, SyncRun, now_msk
@@ -437,7 +437,7 @@ def _sync_project() -> None:
 
 
 def sync_all() -> None:
-    for project in [LEGACY_PROJECT, *registered_projects()]:
+    for project in [LEGACY_PROJECT, *active_projects()]:
         try:
             with project_scope(project):
                 _sync_project()

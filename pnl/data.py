@@ -5,7 +5,7 @@ from datetime import date
 import pandas as pd
 from sqlalchemy import case, func, select
 
-from core.db import project_engine
+from core.db import cabinet_scope, project_engine
 from core.models import (
     AdCampaign, AdSpend, Cabinet, CostOfGoods, FixedCost, LedgerEntry, LegalEntity,
     OrderLine, Product, TaxSetting,
@@ -28,9 +28,15 @@ def load(date_from: date, date_to: date, cabinet_ids: list[int] | None = None) -
 
     cabs = _frame(select(Cabinet.id, Cabinet.marketplace, Cabinet.name, Cabinet.entity_id,
                          Cabinet.active), ["id"])
+    allowed = cabinet_scope()
+    incomplete_entities = set()
+    if allowed is not None:
+        visible = cabs["id"].isin(allowed)
+        incomplete_entities = set(cabs.loc[~visible, "entity_id"].dropna())
+        cabs = cabs[visible]
     ents = _frame(select(LegalEntity.id, LegalEntity.name, LegalEntity.kind), ["id"])
-    ids = list(cabs["id"]) if not cabinet_ids else list(cabinet_ids)
-    # taxes are per entity: always load all cabinets of the selected entities
+    ids = list(cabs["id"]) if not cabinet_ids else list(cabs[cabs["id"].isin(cabinet_ids)]["id"])
+    # Compute annual taxes from the cabinets of the entity within the permitted scope.
     ent_ids = set(cabs[cabs["id"].isin(ids)]["entity_id"].dropna())
     tax_ids = list(set(ids) | set(cabs[cabs["entity_id"].isin(ent_ids)]["id"]))
 
@@ -73,11 +79,17 @@ def load(date_from: date, date_to: date, cabinet_ids: list[int] | None = None) -
                           TaxSetting.vat_mode, TaxSetting.has_employees, TaxSetting.ip_contrib_monthly,
                           TaxSetting.vat_vs_prior_year),
                    ["entity_id", "valid_from", "regime"])
+    if allowed is not None:
+        ents = ents[ents["id"].isin(ent_ids)]
+        taxes = taxes[taxes["entity_id"].isin(ent_ids)].copy()
+        taxes.loc[taxes["entity_id"].isin(incomplete_entities), "vat_vs_prior_year"] = 0.0
+        cogs = cogs[cogs["cabinet_id"].isna() | cogs["cabinet_id"].isin(tax_ids)]
 
     # fixed costs of the selected scope only
     if not fixed.empty:
-        keep = fixed["cabinet_id"].isin(ids) | (fixed["cabinet_id"].isna() & fixed["entity_id"].isin(ent_ids))
-        if not cabinet_ids:
+        keep = fixed["cabinet_id"].isin(ids) | (fixed["cabinet_id"].isna()
+                                               & fixed["entity_id"].isin(ent_ids - incomplete_entities))
+        if not cabinet_ids and allowed is None:
             keep = keep | (fixed["cabinet_id"].isna() & fixed["entity_id"].isna())
         fixed = fixed[keep]
 

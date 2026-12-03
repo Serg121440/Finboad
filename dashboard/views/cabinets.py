@@ -10,7 +10,7 @@ from sqlalchemy import delete, select
 from core.crypto import SecretMissing, decrypt, encrypt, mask
 from core.db import session
 from core.models import Cabinet, LegalEntity, SyncRun, TaxSetting, now_msk
-from dashboard.common import MP_NAMES, data_changed, show_period
+from dashboard.common import MP_NAMES, access, data_changed, show_period
 from dashboard.theme import card
 from pnl.tax import REGIMES, VAT_MODES, regime_from_marketplace
 from sync import runner
@@ -154,14 +154,15 @@ def _key_fields(mp: str, prefix: str, current: dict | None = None) -> dict:
     return {k: (v.strip() if v and v.strip() else current.get(k, "")) for k, v in keys.items()}
 
 
-def _new_cabinet_form(entities: dict, *, expanded: bool):
+def _new_cabinet_form(entities: dict, *, expanded: bool, load_history: bool = True):
     with st.expander("Подключить кабинет", expanded=expanded):
         mp = st.radio("Маркетплейс", ["ozon", "wb"], format_func=MP_NAMES.get, horizontal=True, key="new_mp")
         c1, c2, c3 = st.columns([2, 2, 1])
         name = c1.text_input("Название кабинета", placeholder="Perfetto ООО", key="new_name")
         ent = c2.selectbox("Юрлицо", ["—"] + list(entities), key="new_ent")
         hist = c3.date_input("Загрузить с", value=date.today() - timedelta(days=90), format="DD.MM.YYYY",
-                             key="new_hist", help="Первая загрузка. WB отдаёт отчёт 1 раз в минуту — год истории "
+                             key="new_hist", disabled=not load_history,
+                             help="Первая загрузка. WB отдаёт отчёт 1 раз в минуту — год истории "
                                                    "грузится долго.")
         keys = _key_fields(mp, "new")
         if st.button("Проверить и подключить", type="primary"):
@@ -185,7 +186,7 @@ def _new_cabinet_form(entities: dict, *, expanded: bool):
                 s.flush()
                 cid = cab.id
             _show_report(report)
-            if runner.key_status(report) != "error":
+            if load_history and runner.key_status(report) != "error":
                 runner.start_background(cid)
                 st.success("Кабинет подключён, загрузка данных началась в фоне.")
             st.rerun()
@@ -217,6 +218,7 @@ def _runs(cab_id: int) -> pd.DataFrame:
 
 
 def _cabinet_card(c: Cabinet, entities: dict):
+    acc = access()
     status = {"ok": "🟢", "partial": "🟡", "error": "🔴"}.get(c.key_status, "⚪")
     running = runner.is_running(c.id)
     title = f"{status} {MP_NAMES[c.marketplace]} · {c.name}" + (" · загрузка…" if running else "")
@@ -268,26 +270,16 @@ def _cabinet_card(c: Cabinet, entities: dict):
             with st.popover("Права ключей"):
                 _show_report(json.loads(c.key_report))
 
-        st.markdown("**Загрузить историю**")
-        st.caption("Обычно не нужно: новые дни грузятся каждое утро, а нужный период загружается кнопкой "
-                   "«Обновить данные» над любым отчётом. Здесь — первая загрузка или перезагрузка отдельных данных.")
-        d1, d2, d3, d4 = st.columns([1, 1, 2, 1])
-        f0 = d1.date_input("с", value=date.today() - timedelta(days=30), format="DD.MM.YYYY", key=f"f0_{c.id}")
-        f1 = d2.date_input("по", value=date.today() - timedelta(days=1), format="DD.MM.YYYY", key=f"f1_{c.id}",
-                           max_value=date.today())
-        streams = d3.multiselect("Что", list(STREAM), default=list(STREAM), format_func=STREAM.get,
-                                 key=f"st_{c.id}")
-        if d4.button("Загрузить", key=f"sync_{c.id}", disabled=running, type="primary"):
-            runner.start_background(c.id, f0, f1, tuple(streams))
-            show_period(f0, f1)
-            st.toast(f"Загрузка {f0:%d.%m.%Y} — {f1:%d.%m.%Y} запущена; отчёты откроются на этом периоде")
-            st.rerun()
+        if acc.can_upload:
+            _load_history(c, running)
         runs = _runs(c.id)
         if not runs.empty:
             st.dataframe(runs, hide_index=True, use_container_width=True)
         if running:
             st.button("Обновить статус", key=f"refresh_{c.id}")
 
+        if not acc.owner:
+            return
         with st.popover("Обновить ключи"):
             try:
                 current = decrypt(c.secrets)
@@ -315,7 +307,25 @@ def _cabinet_card(c: Cabinet, entities: dict):
                 st.rerun()
 
 
+def _load_history(c: Cabinet, running: bool):
+    st.markdown("**Загрузить историю**")
+    st.caption("Обычно не нужно: новые дни грузятся каждое утро, а нужный период загружается кнопкой "
+               "«Обновить данные» над любым отчётом. Здесь — первая загрузка или перезагрузка отдельных данных.")
+    d1, d2, d3, d4 = st.columns([1, 1, 2, 1])
+    f0 = d1.date_input("с", value=date.today() - timedelta(days=30), format="DD.MM.YYYY", key=f"f0_{c.id}")
+    f1 = d2.date_input("по", value=date.today() - timedelta(days=1), format="DD.MM.YYYY", key=f"f1_{c.id}",
+                       max_value=date.today())
+    streams = d3.multiselect("Что", list(STREAM), default=list(STREAM), format_func=STREAM.get, key=f"st_{c.id}")
+    if d4.button("Загрузить", key=f"sync_{c.id}", disabled=running, type="primary"):
+        runner.start_background(c.id, f0, f1, tuple(streams))
+        show_period(f0, f1)
+        st.toast(f"Загрузка {f0:%d.%m.%Y} — {f1:%d.%m.%Y} запущена; отчёты откроются на этом периоде")
+        st.rerun()
+
+
 def render():
+    if not access().can_manage_settings:
+        st.stop()
     st.title("Кабинеты и налоги")
     with session() as s:
         entities = {e.name: e.id for e in s.scalars(select(LegalEntity).order_by(LegalEntity.name))}
@@ -329,4 +339,4 @@ def render():
                "14 дней перечитываются, потому что маркетплейс задним числом поправляет начисления.")
     for c in cabs:
         _cabinet_card(c, entities)
-    _new_cabinet_form(entities, expanded=not cabs)
+    _new_cabinet_form(entities, expanded=not cabs, load_history=access().can_upload)

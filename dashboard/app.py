@@ -1,7 +1,6 @@
 """Finboard — Streamlit entry point.
 
-Owner: all pages. Share link (?share=token): read-only result pages for the
-cabinets the link allows.
+Show pages according to project access and the signed-in account's permissions.
 """
 
 import os
@@ -12,17 +11,18 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import streamlit as st
 
-from core.db import DatabaseUnavailable, LEGACY_PROJECT, init_db, is_sqlite, project_scope
+from core.db import DatabaseUnavailable, init_db, is_sqlite, project_scope
 from core import config
 from dashboard.common import logout, remember_login, require_access
 from dashboard.theme import inject_css, theme_toggle_sidebar
 from dashboard.views import (
-    access as access_view, ads, cabinets, cogs, fixed, pnl_months, products, summary, tools, uploads,
+    access as access_view, admin, ads, cabinets, cogs, fixed, pnl_months, products, summary, team, tools, uploads,
 )
 
 STATIC = Path(__file__).parent / "static"
+ICON = STATIC / "logo_icon.svg"
 
-st.set_page_config(page_title="Finboard — финансы маркетплейсов", page_icon="📊", layout="wide",
+st.set_page_config(page_title="Finboard — финансы маркетплейсов", page_icon=ICON, layout="wide",
                    initial_sidebar_state="expanded")
 
 
@@ -51,24 +51,26 @@ inject_css()
 acc = require_access()
 previous_access = st.session_state.get("access")
 if previous_access and previous_access != acc:
-    auth_keys = {"account_id", "owner_ok", "set_owner_cookie", "logged_out", "share_token",
-                 "share_project", "share_seen"}
+    auth_keys = {"account_id", "account_version", "selected_project", "owner_ok", "set_owner_cookie",
+                 "logged_out", "share_token", "share_project", "share_seen"}
     for key in list(st.session_state):
         if key not in auth_keys:
             del st.session_state[key]
 st.session_state["access"] = acc
 remember_login()
 
-st.logo(str(STATIC / "logo.svg"), size="large", icon_image=str(STATIC / "logo_icon.svg"))
+st.logo(str(STATIC / "logo.svg"), size="large", icon_image=str(ICON))
 with st.sidebar:
     st.text(acc.project_name)
     if acc.owner and is_sqlite():
         st.caption("⚠️ Локальная база SQLite (DATABASE_URL не задан)")
-    if not acc.owner:
+    if acc.account_id:
+        st.caption(team.plan_label(acc.plan))
+    if not acc.owner and not acc.account_id:
         st.caption(f"Просмотр по ссылке{': ' + acc.label if acc.label else ''}")
     elif st.button("Выйти", key="logout"):
         logout()
-        if acc.project_id != LEGACY_PROJECT or not config.OWNER_PASSWORD:
+        if acc.account_id or not config.OWNER_PASSWORD:
             st.rerun()
         st.info("Вы вышли. Обновите страницу, чтобы войти снова.")
         st.stop()
@@ -83,27 +85,45 @@ def _page(fn, **kw):
     return p
 
 
-pages = {
-    "Отчёты": [
+pages = {}
+if acc.project_active:
+    pages["Отчёты"] = [
         _page(summary.render, title="Финансовый результат", icon=":material/monitoring:",
               url_path="summary", default=True),
         _page(pnl_months.render, title="ОПиУ по месяцам", icon=":material/table_chart:", url_path="pnl"),
         _page(products.render, title="Товары", icon=":material/inventory_2:", url_path="products"),
         _page(ads.render, title="Реклама", icon=":material/campaign:", url_path="ads"),
-    ],
-}
-if acc.owner:
-    pages["Данные"] = [
+    ]
+if acc.can_manage_settings:
+    pages.setdefault("Данные", []).extend([
         _page(cogs.render, title="Себестоимость", icon=":material/sell:", url_path="cogs"),
         _page(fixed.render, title="Постоянные расходы", icon=":material/receipt_long:", url_path="fixed"),
         _page(cabinets.render, title="Кабинеты и налоги", icon=":material/storefront:", url_path="cabinets"),
-        _page(uploads.render, title="Загрузка отчётов", icon=":material/upload_file:", url_path="uploads"),
-        _page(access_view.render, title="Доступ по ссылке", icon=":material/share:", url_path="access"),
-    ]
+    ])
     pages["Доп. инструменты"] = [
         _page(tools.render, title="Инструменты", icon=":material/construction:", url_path="tools"),
     ]
+if acc.can_upload:
+    pages.setdefault("Данные", []).append(
+        _page(uploads.render, title="Загрузка отчётов", icon=":material/upload_file:", url_path="uploads"))
+if acc.owner and acc.project_active:
+    pages.setdefault("Данные", []).append(
+        _page(access_view.render, title="Доступ по ссылке", icon=":material/share:", url_path="access"))
+    pages.setdefault("Доступ", []).append(
+        _page(team.render, title="Команда проекта", icon=":material/group:", url_path="team"))
+if acc.account_id:
+    pages.setdefault("Доступ", []).append(
+        _page(team.projects, title="Мои проекты", icon=":material/folder_open:", url_path="projects",
+              default=not acc.project_active))
+if acc.platform_admin:
+    pages["Администрирование"] = [
+        _page(admin.render, title="Проекты и пользователи", icon=":material/manage_accounts:", url_path="admin"),
+    ]
 
 st.session_state["_pages"] = page_by_path
-with project_scope(acc.project_id):
-    st.navigation(pages, position="sidebar").run()
+if not acc.project_active:
+    st.warning("Доступ к отчётам проекта истёк. Для продления обратитесь к администратору Finboard.")
+elif acc.allowed_cabinets is not None:
+    st.caption("Показатели и налоги рассчитаны по доступным кабинетам.")
+with project_scope(acc.project_id, acc.allowed_cabinets):
+    st.navigation(pages, position="sidebar", expanded=True).run()

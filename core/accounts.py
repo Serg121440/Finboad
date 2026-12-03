@@ -11,7 +11,9 @@ from uuid import uuid4
 from sqlalchemy import Column, DateTime, Integer, String, select
 from sqlalchemy.exc import IntegrityError
 
+from core import config
 from core.db import AccountBase, account_session, provision_project
+from core.models import now_msk
 
 PASSWORD_ITERATIONS = 600_000
 
@@ -26,12 +28,20 @@ class Account(AccountBase):
     password_digest = Column(String(64), nullable=False)
     failed_attempts = Column(Integer, nullable=False, default=0)
     locked_until = Column(DateTime(timezone=True))
+    created_at = Column(DateTime, default=now_msk)
+    blocked_at = Column(DateTime)
+    login_version = Column(Integer, default=0)
 
 
 @dataclass(frozen=True)
 class Identity:
     project_id: str
     name: str
+    login_version: int = 0
+
+
+def _identity(account: Account) -> Identity:
+    return Identity(account.id, account.project_name, account.login_version or 0)
 
 
 class DuplicateLogin(ValueError):
@@ -43,6 +53,8 @@ def _digest(password: str, salt: bytes) -> str:
 
 
 def register(login: str, password: str, project_name: str) -> Identity:
+    from core.project_access import ProjectPlan
+
     login, project_name = login.strip().casefold(), project_name.strip()
     if not re.fullmatch(r"[\w.@+-]{3,128}", login):
         raise ValueError("Логин должен содержать от 3 до 128 символов без пробелов.")
@@ -60,6 +72,9 @@ def register(login: str, password: str, project_name: str) -> Identity:
         except IntegrityError as e:
             raise DuplicateLogin("Логин уже занят.") from e
         provision_project(project_id, s.connection())
+        if config.TRIAL_DAYS:
+            s.add(ProjectPlan(project_id=project_id, kind="trial",
+                              until=now_msk().date() + timedelta(days=config.TRIAL_DAYS - 1)))
     return Identity(project_id, project_name)
 
 
@@ -79,7 +94,7 @@ def authenticate(login: str, password: str) -> Identity | None:
             account.locked_until = None
         salt = bytes.fromhex(account.password_salt) if account else bytes(16)
         digest = _digest(password, salt)
-        if account is None:
+        if account is None or account.blocked_at:
             return None
         if not hmac.compare_digest(account.password_digest, digest):
             account.failed_attempts += 1
@@ -87,13 +102,13 @@ def authenticate(login: str, password: str) -> Identity | None:
                 account.locked_until = now + timedelta(minutes=10)
             return None
         account.failed_attempts = 0
-        return Identity(account.id, account.project_name)
+        return _identity(account)
 
 
-def identity(project: str) -> Identity | None:
+def identity(account_id: str) -> Identity | None:
     with account_session() as s:
-        account = s.get(Account, project)
-        return Identity(account.id, account.project_name) if account else None
+        account = s.get(Account, account_id)
+        return _identity(account) if account and not account.blocked_at else None
 
 
 def registered_projects() -> list[str]:
