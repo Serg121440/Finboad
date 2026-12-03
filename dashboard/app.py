@@ -51,8 +51,8 @@ inject_css()
 acc = require_access()
 previous_access = st.session_state.get("access")
 if previous_access and previous_access != acc:
-    auth_keys = {"account_id", "account_version", "selected_project", "owner_ok", "set_owner_cookie",
-                 "logged_out", "share_token", "share_project", "share_seen"}
+    auth_keys = {"account_id", "account_version", "admin_token", "selected_project", "owner_ok", "set_owner_cookie",
+                 "logged_out", "share_token", "share_project", "share_seen", "pending_invite"}
     for key in list(st.session_state):
         if key not in auth_keys:
             del st.session_state[key]
@@ -66,11 +66,11 @@ with st.sidebar:
         st.caption("⚠️ Локальная база SQLite (DATABASE_URL не задан)")
     if acc.account_id:
         st.caption(team.plan_label(acc.plan))
-    if not acc.owner and not acc.account_id:
+    if not acc.owner and not acc.account_id and not acc.env_admin:
         st.caption(f"Просмотр по ссылке{': ' + acc.label if acc.label else ''}")
     elif st.button("Выйти", key="logout"):
         logout()
-        if acc.account_id or not config.OWNER_PASSWORD:
+        if acc.account_id or acc.env_admin or not config.OWNER_PASSWORD:
             st.rerun()
         st.info("Вы вышли. Обновите страницу, чтобы войти снова.")
         st.stop()
@@ -121,9 +121,12 @@ if acc.platform_admin:
     ]
 
 st.session_state["_pages"] = page_by_path
-if not acc.project_active:
+if not acc.project_active and not acc.env_admin:
     st.warning("Доступ к отчётам проекта истёк. Для продления обратитесь к администратору Finboard.")
 elif acc.allowed_cabinets is not None:
     st.caption("Показатели и налоги рассчитаны по доступным кабинетам.")
 with project_scope(acc.project_id, acc.allowed_cabinets):
-    st.navigation(pages, position="sidebar", expanded=True).run()
+    page = st.navigation(pages, position="sidebar", expanded=True)
+    if acc.account_id and st.session_state.get("pending_invite"):
+        team.accept_invitation()
+    page.run()

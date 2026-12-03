@@ -3,7 +3,7 @@
 import hmac
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from hashlib import pbkdf2_hmac
+from hashlib import pbkdf2_hmac, sha256
 import re
 from secrets import token_bytes
 from uuid import uuid4
@@ -16,6 +16,7 @@ from core.db import AccountBase, account_session, provision_project
 from core.models import now_msk
 
 PASSWORD_ITERATIONS = 600_000
+ENV_ADMIN = "env-admin"
 
 
 class Account(AccountBase):
@@ -76,6 +77,20 @@ def register(login: str, password: str, project_name: str) -> Identity:
             s.add(ProjectPlan(project_id=project_id, kind="trial",
                               until=now_msk().date() + timedelta(days=config.TRIAL_DAYS - 1)))
     return Identity(project_id, project_name)
+
+
+def admin_session_token() -> str | None:
+    if not config.ADMIN_LOGIN or len(config.ADMIN_PASSWORD) < 16:
+        return None
+    return hmac.new(config.ADMIN_PASSWORD.encode(), f"finboard:admin:{config.ADMIN_LOGIN}".encode(), sha256).hexdigest()
+
+
+def authenticate_admin(login: str, password: str) -> str | None:
+    token = admin_session_token()
+    if token and hmac.compare_digest(login.strip().casefold().encode(), config.ADMIN_LOGIN.casefold().encode()):
+        if hmac.compare_digest(password.encode(), config.ADMIN_PASSWORD.encode()):
+            return token
+    return None
 
 
 def authenticate(login: str, password: str) -> Identity | None:

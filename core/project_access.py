@@ -1,17 +1,24 @@
 """Project membership, account moderation, and subscription access."""
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
+from hashlib import sha256
 import json
+import re
+from secrets import token_urlsafe
 
-from sqlalchemy import Boolean, Column, Date, DateTime, ForeignKey, String, Text, or_, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import Boolean, Column, Date, DateTime, ForeignKey, String, Text, delete, func, or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from core import config
-from core.accounts import Account, identity
+from core.accounts import ENV_ADMIN, Account, admin_session_token, identity
 from core.db import AccountBase, LEGACY_PROJECT, account_session, project_scope, session
 from core.models import Cabinet, now_msk
+
+TEAM_LIMIT = 5
+INVITATION_DAYS = 7
 
 
 class Membership(AccountBase):
@@ -25,10 +32,25 @@ class Membership(AccountBase):
     upload = Column(Boolean, nullable=False, default=False)
     settings = Column(Boolean, nullable=False, default=False)
     accepted_at = Column(DateTime)
+    display_name = Column(String(100))
 
-    @property
-    def selected_cabinets(self) -> list[int] | None:
-        return None if self.cabinet_grants is None else [int(k) for k in json.loads(self.cabinet_grants)]
+
+class TeamLock(AccountBase):
+    __tablename__ = "fb_team_lock"
+
+    project_id = Column(String(32), primary_key=True)
+
+
+class TeamInvitation(AccountBase):
+    __tablename__ = "fb_team_invitation"
+
+    token_hash = Column(String(64), primary_key=True)
+    project_id = Column(String(32), nullable=False, index=True)
+    expires_at = Column(DateTime, nullable=False)
+    cabinet_grants = Column(Text)
+    upload = Column(Boolean, nullable=False, default=False)
+    settings = Column(Boolean, nullable=False, default=False)
+    display_name = Column(String(100))
 
 
 class ProjectPlan(AccountBase):
@@ -118,11 +140,15 @@ def _require_owner(project_id: str, owner_id: str | None) -> None:
         raise PermissionError("Только владелец проекта управляет командой.")
 
 
-def team(project_id: str, owner_id: str | None) -> list[tuple[Membership, str]]:
+def team(project_id: str, owner_id: str | None) -> list[tuple[Membership | TeamInvitation, str]]:
     _require_owner(project_id, owner_id)
     with account_session() as s:
-        return list(s.execute(select(Membership, Account.login).join(Account)
-                              .where(Membership.project_id == project_id).order_by(Account.login)))
+        members = list(s.execute(select(Membership, Account.login).join(Account)
+                                 .where(Membership.project_id == project_id).order_by(Account.login)))
+        invites = s.scalars(select(TeamInvitation).where(
+            TeamInvitation.project_id == project_id, TeamInvitation.expires_at > now_msk()
+        ).order_by(TeamInvitation.expires_at))
+        return members + [(invitation, "") for invitation in invites]
 
 
 def _cabinet_stamps(project_id: str, ids: list[int]) -> dict[str, str]:
@@ -131,7 +157,7 @@ def _cabinet_stamps(project_id: str, ids: list[int]) -> dict[str, str]:
             select(Cabinet.id, Cabinet.created_at).where(Cabinet.id.in_(ids)))}
 
 
-def permitted_cabinets(member: Membership) -> list[int] | None:
+def permitted_cabinets(member: Membership | TeamInvitation) -> list[int] | None:
     if member.cabinet_grants is None:
         return None
     granted = json.loads(member.cabinet_grants)
@@ -152,26 +178,113 @@ def _grants(project_id: str, ids: list[int] | None, settings: bool) -> str | Non
     return json.dumps(stamps)
 
 
-def invite(project_id: str, owner_id: str | None, login: str, ids: list[int] | None,
-           *, upload: bool, settings: bool) -> None:
+def _lock_team(s: Session, project_id: str) -> None:
+    # Serialize seat changes even before the project has any members. The insert
+    # starts the write transaction on SQLite, whose SELECT has no FOR UPDATE.
+    insert = pg_insert if s.get_bind().dialect.name == "postgresql" else sqlite_insert
+    s.execute(insert(TeamLock).values(project_id=project_id).on_conflict_do_nothing())
+    s.get(TeamLock, project_id, with_for_update=True)
+
+
+def _seat_count(s: Session, project_id: str) -> int:
+    members = select(func.count()).select_from(Membership).where(Membership.project_id == project_id)
+    pending = select(func.count()).select_from(TeamInvitation).where(
+        TeamInvitation.project_id == project_id, TeamInvitation.expires_at > now_msk())
+    return s.scalar(select(members.scalar_subquery() + pending.scalar_subquery()))
+
+
+def _invitation_digest(token: str) -> str:
+    return sha256(token.encode()).hexdigest()
+
+
+def valid_invite_token(token: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9_-]{43}", token))
+
+
+def _display_name(value: str) -> str:
+    name = value.strip()
+    if len(name) > 100:
+        raise ValueError("Имя должно содержать до 100 символов.")
+    return name
+
+
+def invite(project_id: str, owner_id: str | None, ids: list[int] | None,
+           *, upload: bool, settings: bool, display_name: str = "") -> tuple[str, str]:
+    _require_owner(project_id, owner_id)
+    name = _display_name(display_name)
+    grants = _grants(project_id, ids, settings)
+    target = project(project_id)
+    if target is None or not target.plan.active:
+        raise ValueError("Доступ к проекту истёк.")
+    token = token_urlsafe(32)
+    digest = _invitation_digest(token)
+    with account_session() as s:
+        _lock_team(s, project_id)
+        s.execute(delete(TeamInvitation).where(
+            TeamInvitation.project_id == project_id, TeamInvitation.expires_at <= now_msk()))
+        if _seat_count(s, project_id) >= TEAM_LIMIT:
+            raise ValueError("В проект можно пригласить до пяти коллег. Освободите место в команде.")
+        s.add(TeamInvitation(project_id=project_id, token_hash=digest,
+                             expires_at=now_msk() + timedelta(days=INVITATION_DAYS),
+                             cabinet_grants=grants, upload=upload, settings=settings, display_name=name))
+    return digest, token
+
+
+def accept_invite(token: str, account_id: str) -> str:
+    message = "Приглашение истекло или было отозвано. Попросите владельца отправить новое."
+    if not valid_invite_token(token):
+        raise ValueError(message)
+    digest = _invitation_digest(token)
+    with account_session() as s:
+        # Find the project before locking its seats. Re-read after locking in case
+        # another session revoked or used the invitation while we were waiting.
+        project_id = s.scalar(select(TeamInvitation.project_id).where(TeamInvitation.token_hash == digest))
+        if project_id is None:
+            raise ValueError(message)
+        _lock_team(s, project_id)
+        invitation = s.get(TeamInvitation, digest, with_for_update=True)
+        if invitation is None or invitation.expires_at <= now_msk():
+            raise ValueError(message)
+        account = s.get(Account, account_id)
+        if account is None or account.blocked_at:
+            raise ValueError("Войдите в Finboard, чтобы принять приглашение.")
+        if account.id == project_id:
+            raise ValueError("У владельца уже есть полный доступ к проекту.")
+        if s.get(Membership, (project_id, account_id)) is not None:
+            raise ValueError("Вы уже в команде проекта.")
+        s.add(Membership(project_id=project_id, account_id=account_id, accepted_at=now_msk(),
+                         cabinet_grants=invitation.cabinet_grants, upload=invitation.upload,
+                         settings=invitation.settings, display_name=invitation.display_name))
+        s.delete(invitation)
+    return project_id
+
+
+def update_invite(project_id: str, owner_id: str | None, invite_id: str, ids: list[int] | None,
+                  *, upload: bool, settings: bool, display_name: str | None = None) -> None:
     _require_owner(project_id, owner_id)
     grants = _grants(project_id, ids, settings)
     with account_session() as s:
-        recipient = s.scalar(select(Account).where(Account.login == login.strip().casefold()))
-        if recipient is None or recipient.blocked_at:
-            raise ValueError("Укажите логин действующего аккаунта Finboard.")
-        if recipient.id == owner_id:
-            raise ValueError("У владельца уже есть полный доступ к проекту.")
-        s.add(Membership(project_id=project_id, account_id=recipient.id, cabinet_grants=grants,
-                         upload=upload, settings=settings))
-        try:
-            s.flush()
-        except IntegrityError as e:
-            raise ValueError("Этот аккаунт уже приглашён в проект.") from e
+        invitation = s.get(TeamInvitation, invite_id, with_for_update=True)
+        if invitation is None or invitation.project_id != project_id or invitation.expires_at <= now_msk():
+            raise ValueError("Приглашение больше не действует. Обновите список команды.")
+        invitation.cabinet_grants, invitation.upload, invitation.settings = grants, upload, settings
+        if display_name is not None:
+            invitation.display_name = _display_name(display_name)
+
+
+def revoke_invite(project_id: str, owner_id: str | None, invite_id: str) -> None:
+    _require_owner(project_id, owner_id)
+    with account_session() as s:
+        _lock_team(s, project_id)
+        invitation = s.get(TeamInvitation, invite_id, with_for_update=True)
+        if invitation and invitation.project_id == project_id:
+            s.delete(invitation)
+        else:
+            raise ValueError("Приглашение уже принято или отозвано. Обновите список команды.")
 
 
 def update_member(project_id: str, owner_id: str | None, account_id: str, ids: list[int] | None,
-                  *, upload: bool, settings: bool) -> None:
+                  *, upload: bool, settings: bool, display_name: str | None = None) -> None:
     _require_owner(project_id, owner_id)
     grants = _grants(project_id, ids, settings)
     with account_session() as s:
@@ -179,11 +292,14 @@ def update_member(project_id: str, owner_id: str | None, account_id: str, ids: l
         if member is None:
             raise ValueError("Доступ этого участника уже отозван.")
         member.cabinet_grants, member.upload, member.settings = grants, upload, settings
+        if display_name is not None:
+            member.display_name = _display_name(display_name)
 
 
 def revoke(project_id: str, owner_id: str | None, account_id: str) -> None:
     _require_owner(project_id, owner_id)
     with account_session() as s:
+        _lock_team(s, project_id)
         member = s.get(Membership, (project_id, account_id), with_for_update=True)
         if member:
             s.delete(member)
@@ -194,6 +310,8 @@ def is_admin(account_id: str) -> bool:
 
 
 def _require_admin(actor_id: str) -> None:
+    if actor_id == ENV_ADMIN and admin_session_token():
+        return
     if not is_admin(actor_id) or identity(actor_id) is None:
         raise PermissionError("Требуются права администратора Finboard.")
 

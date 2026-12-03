@@ -1,8 +1,11 @@
-"""The signed-out start page and its three entry paths."""
+"""The signed-out start page."""
 
+from collections import OrderedDict, deque
 import hmac
 from html import escape
 import logging
+from threading import Lock
+from time import monotonic
 
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
@@ -86,11 +89,41 @@ def _style() -> None:
     """)
 
 
+@st.cache_resource
+def _attempts():
+    return Lock(), OrderedDict()
+
+
+def _allow_attempt(action: str, limit: int, window: int) -> bool:
+    lock, attempts = _attempts()
+    key = (action, st.context.ip_address or "")
+    with lock:
+        now = monotonic()
+        times = attempts.setdefault(key, deque())
+        while times and now - times[0] >= window:
+            times.popleft()
+        attempts.move_to_end(key)
+        if len(attempts) > 1024:
+            attempts.popitem(last=False)
+        if len(times) >= limit:
+            return False
+        times.append(now)
+        return True
+
+
 def _personal_login():
     with st.form("account_login", clear_on_submit=True, border=False):
         login = st.text_input("Логин", max_chars=128)
         password = st.text_input("Пароль", type="password", max_chars=256)
         if st.form_submit_button("Войти", type="primary", width="stretch"):
+            if accounts.admin_session_token() and login.strip().casefold() == config.ADMIN_LOGIN.casefold():
+                if not _allow_attempt("admin", 12, 60):
+                    st.error("Слишком много попыток. Повторите вход через минуту.")
+                    return
+                token = accounts.authenticate_admin(login, password)
+                if token:
+                    st.session_state["admin_token"] = token
+                    st.rerun()
             account = accounts.authenticate(login, password)
             if account is not None:
                 _enter_account(account)
@@ -103,17 +136,19 @@ def _enter_account(account: accounts.Identity):
     st.rerun()
 
 
-def _register():
+def _register(*, inviting: bool):
     with st.form("account_register", clear_on_submit=True, border=False):
-        st.html('<p class="fb-auth-note">После регистрации откроется новый проект для ваших кабинетов и отчётов.</p>')
-        name = st.text_input("Название проекта", max_chars=100)
+        name = "Личный проект" if inviting else st.text_input("Название проекта", max_chars=100)
         login = st.text_input("Логин", key="new_account_login", max_chars=128)
-        password = st.text_input("Пароль", type="password", key="new_account_password", max_chars=256,
+        password = st.text_input("Пароль", key="new_account_password", type="password", max_chars=256,
                                  help="От 12 символов.")
         repeat = st.text_input("Повторите пароль", type="password", max_chars=256)
-        if st.form_submit_button("Создать проект", type="primary", width="stretch"):
+        if st.form_submit_button("Зарегистрироваться", type="primary", width="stretch"):
             if repeat != password:
                 st.error("Пароли должны совпадать.")
+                return
+            if not _allow_attempt("register", 8, 600):
+                st.error("Слишком много попыток. Попробуйте через несколько минут.")
                 return
             try:
                 account = accounts.register(login, password, name)
@@ -144,7 +179,7 @@ def _existing_project(local_project: bool):
         st.rerun()
 
 
-def render(local_project: bool) -> None:
+def render(local_project: bool, *, inviting: bool = False) -> None:
     base = st.get_option("server.baseUrlPath").strip("/")
     static = escape(f"/{base}/app/static" if base else "/app/static", quote=True)
     _style()
@@ -157,19 +192,25 @@ def render(local_project: bool) -> None:
             <h1>Финансы<br>маркетплейсов</h1>
             <p>Отчёты и юнит-экономика<br>Ozon и Wildberries.</p>
           </div>
-          <figure class="fb-auth-logo"><img src="{static}/stone-bear-agency.jpg" alt="Stone Bear Agency"></figure>
+          <figure class="fb-auth-logo"><img src="{static}/stone-bear.jpg" alt="Stone Bear"></figure>
         </section>
         """)
         with panel.container(key="fb-auth-form"):
             st.html('<h2 class="fb-auth-title">Доступ к проекту</h2>')
+            if inviting:
+                st.caption("Войдите или зарегистрируйтесь, чтобы принять приглашение в команду.")
+                if st.button("Закрыть приглашение", type="tertiary"):
+                    st.query_params.pop("invite", None)
+                    st.session_state.pop("pending_invite", None)
+                    st.rerun()
             labels = ["Войти", "Регистрация"]
-            if config.OWNER_PASSWORD or local_project:
+            if not inviting and (config.OWNER_PASSWORD or local_project):
                 labels.append("Текущий проект")
             login, signup, *existing = st.tabs(labels)
             with login:
                 _personal_login()
             with signup:
-                _register()
+                _register(inviting=inviting)
             if existing:
                 with existing[0]:
                     _existing_project(local_project)

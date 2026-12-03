@@ -59,10 +59,19 @@ class Access:
     upload: bool = False
     settings: bool = False
     plan: project_access.Plan = field(default_factory=project_access.Plan)
+    env_admin: bool = False
+
+    @property
+    def admin_actor(self) -> str | None:
+        if self.env_admin:
+            return accounts.ENV_ADMIN
+        if self.account_id and project_access.is_admin(self.account_id):
+            return self.account_id
+        return None
 
     @property
     def platform_admin(self) -> bool:
-        return bool(self.account_id and project_access.is_admin(self.account_id))
+        return self.admin_actor is not None
 
     @property
     def can_upload(self) -> bool:
@@ -162,6 +171,12 @@ def require_access() -> Access:
             st.error("Ссылка недоступна. Уточните доступ у владельца проекта.")
             st.stop()
         return acc
+    invitation = st.query_params.get("invite", "")
+    if project_access.valid_invite_token(invitation):
+        st.session_state["pending_invite"] = invitation
+    admin_token = accounts.admin_session_token()
+    if admin_token and hmac.compare_digest(st.session_state.get("admin_token", ""), admin_token):
+        return Access(owner=False, project_name="Администрирование Finboard", project_active=False, env_admin=True)
     account_id = st.session_state.get("account_id")
     if account_id:
         account = accounts.identity(account_id)
@@ -170,6 +185,9 @@ def require_access() -> Access:
         logout()
         st.warning("Сессия завершена. Войдите снова.")
     local_project = is_sqlite() and st.get_option("server.address") in ("127.0.0.1", "::1", "localhost")
+    if st.session_state.get("pending_invite"):
+        signin.render(local_project, inviting=True)
+        st.stop()
     if st.session_state.get("owner_ok") and (config.OWNER_PASSWORD or local_project):
         return Access(owner=True)
     cookie = st.context.cookies.get(OWNER_COOKIE, "")
