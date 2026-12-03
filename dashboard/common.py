@@ -13,8 +13,8 @@ import pandas as pd
 import streamlit as st
 from sqlalchemy import func, select
 
-from core import accounts, config
-from core.db import LEGACY_PROJECT, current_project, is_sqlite, project_scope, session
+from core import accounts, config, project_access
+from core.db import LEGACY_PROJECT, cabinet_scope, current_project, is_sqlite, project_scope, session
 from core.models import Cabinet, LedgerEntry, LegalEntity, ShareLink, SyncRun, now_msk
 from dashboard import signin
 from dashboard.theme import card
@@ -49,11 +49,32 @@ def num(v) -> str:
 @dataclass
 class Access:
     owner: bool
-    cabinet_ids: list[int] = field(default_factory=list)   # [] = all
+    cabinet_ids: list[int] | None = None  # None = all
     hide_cogs: bool = False
     label: str = ""
     project_id: str = LEGACY_PROJECT
     project_name: str = "Текущий проект"
+    account_id: str | None = None
+    project_active: bool = True
+    upload: bool = False
+    settings: bool = False
+    plan: project_access.Plan = field(default_factory=project_access.Plan)
+
+    @property
+    def platform_admin(self) -> bool:
+        return bool(self.account_id and project_access.is_admin(self.account_id))
+
+    @property
+    def can_upload(self) -> bool:
+        return self.project_active and (self.owner or self.upload)
+
+    @property
+    def can_manage_settings(self) -> bool:
+        return self.project_active and (self.owner or self.settings)
+
+    @property
+    def allowed_cabinets(self) -> tuple[int, ...] | None:
+        return None if self.cabinet_ids is None else tuple(sorted(self.cabinet_ids))
 
 
 def hash_token(token: str) -> str:
@@ -65,13 +86,11 @@ def new_share_token() -> str:
 
 
 def _share_access(token: str, project: str) -> Access | None:
-    if project == LEGACY_PROJECT:
-        project_name = "Текущий проект"
-    else:
-        account = accounts.identity(project) if re.fullmatch(r"[0-9a-f]{32}", project) else None
-        if account is None:
-            return None
-        project_name = account.name
+    if project != LEGACY_PROJECT and not re.fullmatch(r"[0-9a-f]{32}", project):
+        return None
+    target = project_access.project(project)
+    if target is None or not target.plan.active:
+        return None
     with project_scope(project), session() as s:
         link = s.scalars(select(ShareLink).where(ShareLink.token_hash == hash_token(token))).first()
         if not link or link.revoked or (link.expires_at and link.expires_at < now_msk()):
@@ -80,9 +99,9 @@ def _share_access(token: str, project: str) -> Access | None:
             link.uses = (link.uses or 0) + 1
             link.last_used_at = now_msk()
             st.session_state["share_seen"] = True
-        return Access(owner=False, cabinet_ids=json.loads(link.cabinet_ids or "[]"),
+        return Access(owner=False, cabinet_ids=json.loads(link.cabinet_ids or "[]") or None,
                       hide_cogs=bool(link.hide_cogs), label=link.label or "",
-                      project_id=project, project_name=project_name)
+                      project_id=project, project_name=target.name)
 
 
 OWNER_COOKIE = "fb_owner"
@@ -117,6 +136,19 @@ def logout() -> None:
     st.session_state["logged_out"] = True
 
 
+def _account_access(account: accounts.Identity, project_id: str) -> Access:
+    target = project_access.for_account(account.project_id, project_id)
+    if target is None:
+        st.session_state.pop("selected_project", None)
+        target = project_access.project(account.project_id)
+    member = target.membership
+    cabinet_ids = project_access.permitted_cabinets(member) if member else None
+    return Access(owner=member is None, cabinet_ids=cabinet_ids, project_id=target.id,
+                  project_name=target.name, account_id=account.project_id, plan=target.plan,
+                  project_active=target.plan.active, upload=bool(member and member.upload),
+                  settings=bool(member and member.settings and cabinet_ids is None))
+
+
 def require_access() -> Access:
     """Resolve access from an account, a share link, or the existing owner's sign-in."""
     query_token = st.query_params.get("share")
@@ -127,15 +159,16 @@ def require_access() -> Access:
     if token:
         acc = _share_access(token, st.session_state.get("share_project", LEGACY_PROJECT))
         if acc is None:
-            st.error("Ссылка недействительна: срок истёк или доступ отозван.")
+            st.error("Ссылка недоступна. Уточните доступ у владельца проекта.")
             st.stop()
         return acc
     account_id = st.session_state.get("account_id")
     if account_id:
         account = accounts.identity(account_id)
-        if account is not None:
-            return Access(owner=True, project_id=account.project_id, project_name=account.name)
-        st.session_state.pop("account_id", None)
+        if account is not None and account.login_version == st.session_state.get("account_version", 0):
+            return _account_access(account, st.session_state.get("selected_project", account_id))
+        logout()
+        st.warning("Сессия завершена. Войдите снова.")
     local_project = is_sqlite() and st.get_option("server.address") in ("127.0.0.1", "::1", "localhost")
     if st.session_state.get("owner_ok") and (config.OWNER_PASSWORD or local_project):
         return Access(owner=True)
@@ -160,7 +193,7 @@ def project_bound(function):
         acc = require_access()
         if acc != st.session_state.get("access"):
             st.rerun(scope="app")
-        with project_scope(acc.project_id):
+        with project_scope(acc.project_id, acc.allowed_cabinets):
             return function(*args, **kwargs)
 
     return run
@@ -169,16 +202,17 @@ def project_bound(function):
 # ── reference data ───────────────────────────────────────────────────────────
 
 def cabinets_df(include_inactive: bool = False) -> pd.DataFrame:
+    stmt = select(Cabinet).order_by(Cabinet.marketplace, Cabinet.name)
+    allowed = cabinet_scope()
+    if allowed is not None:
+        stmt = stmt.where(Cabinet.id.in_(allowed))
     with session() as s:
-        cabs = s.scalars(select(Cabinet).order_by(Cabinet.marketplace, Cabinet.name)).all()
+        cabs = s.scalars(stmt).all()
         ents = {e.id: e.name for e in s.scalars(select(LegalEntity))}
         rows = [{"id": c.id, "name": c.name, "marketplace": c.marketplace, "entity_id": c.entity_id,
                  "entity": ents.get(c.entity_id, "—"), "active": c.active,
                  "last_sync_at": c.last_sync_at} for c in cabs if include_inactive or c.active]
     df = pd.DataFrame(rows, columns=["id", "name", "marketplace", "entity_id", "entity", "active", "last_sync_at"])
-    acc = st.session_state.get("access")
-    if acc and acc.cabinet_ids:
-        df = df[df["id"].isin(acc.cabinet_ids)]
     return df
 
 
@@ -252,9 +286,9 @@ def period_filters(key: str = "flt", *, single_cabinet: bool = False) -> Filters
     _remembered(f"{key}_period", default_period(), lambda v: v in PERIODS)
     _remembered(f"{key}_range", month, lambda v: isinstance(v, tuple) and len(v) == 2)
     acc = st.session_state.get("access")
-    owner = acc is not None and acc.owner
+    can_sync = acc is not None and acc.can_upload
     with card():
-        c1, c2, c3, c4 = st.columns([1.3, 1.6, 2.2, 1.4] if owner else [1.3, 1.6, 3.6, 0.01],
+        c1, c2, c3, c4 = st.columns([1.3, 1.6, 2.2, 1.4] if can_sync else [1.3, 1.6, 3.6, 0.01],
                                     vertical_alignment="bottom")
         choice = c1.selectbox("Период", PERIODS, key=f"{key}_period", on_change=_keep, args=(f"{key}_period",))
         d0, d1 = _period(choice)
@@ -277,7 +311,7 @@ def period_filters(key: str = "flt", *, single_cabinet: bool = False) -> Filters
             _remembered(cab_key, list(labels), lambda v: all(x in labels for x in v))
             sel = c3.multiselect("Кабинеты", list(labels), key=cab_key, on_change=_keep, args=(cab_key,))
             ids = [labels[x] for x in sel] or list(labels.values())
-        if owner:
+        if can_sync:
             _load_block(c4, d0, d1, ids, {v: k for k, v in labels.items()})
     return Filters(d0, d1, ids, cabs)
 
@@ -416,8 +450,8 @@ def plural(n: int, one: str, few: str, many: str) -> str:
 def _project_cache(**options):
     """Give every cached result an explicit project key, including callers with no version."""
     def decorate(function):
-        def compute_in(project, *args, **kwargs):
-            with project_scope(project):
+        def compute_in(project, allowed_cabinets, *args, **kwargs):
+            with project_scope(project, allowed_cabinets):
                 return function(*args, **kwargs)
 
         compute_in.__qualname__ = function.__qualname__
@@ -425,7 +459,7 @@ def _project_cache(**options):
 
         @wraps(function)
         def run(*args, **kwargs):
-            return cached(current_project(), *args, **kwargs)
+            return cached(current_project(), cabinet_scope(), *args, **kwargs)
 
         run.clear = cached.clear
         return run

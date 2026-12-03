@@ -23,6 +23,7 @@ Base = declarative_base()
 AccountBase = declarative_base()
 LEGACY_PROJECT = "legacy"
 _project = ContextVar("finboard_project", default=None)
+_cabinet_scope = ContextVar("finboard_cabinet_scope", default=None)
 
 # libpq rejects these, and the relaxdev database has no TLS at all.
 _DROP_PARAMS = {"schema", "pgbouncer", "connect_timeout_ms", "sslmode", "ssl", "channel_binding"}
@@ -53,13 +54,15 @@ def is_sqlite() -> bool:
 
 
 @contextmanager
-def project_scope(project: str):
+def project_scope(project: str, cabinet_ids: tuple[int, ...] | None = None):
     if project != LEGACY_PROJECT:
         _schema(project)  # Only identifiers issued by the account registry are valid.
     token = _project.set(project)
+    cabinet_token = _cabinet_scope.set(cabinet_ids)
     try:
         yield
     finally:
+        _cabinet_scope.reset(cabinet_token)
         _project.reset(token)
 
 
@@ -68,6 +71,10 @@ def current_project() -> str:
     if project is None:
         raise RuntimeError("Marketplace data requires an authenticated project scope")
     return project
+
+
+def cabinet_scope() -> tuple[int, ...] | None:
+    return _cabinet_scope.get()
 
 
 def _schema(project: str) -> str:
@@ -91,12 +98,12 @@ def project_engine():
     return engine if project == LEGACY_PROJECT else _project_engine(engine, project)
 
 
-def _create_or_update_tables(conn, schema=None):
+def _create_or_update_tables(conn, schema=None, metadata=Base.metadata):
     """create_all doesn't add columns to existing tables."""
-    Base.metadata.create_all(conn)
+    metadata.create_all(conn)
     insp = inspect(conn)
     quote = conn.dialect.identifier_preparer.quote
-    for table in Base.metadata.sorted_tables:
+    for table in metadata.sorted_tables:
         have = {c["name"] for c in insp.get_columns(table.name, schema=schema)}
         qualified = f"{quote(schema)}.{quote(table.name)}" if schema else quote(table.name)
         for col in table.columns:
@@ -123,10 +130,11 @@ def provision_project(project: str, account_connection):
 def init_db():
     """Initialize the existing workspace, account registry, and registered workspaces."""
     import core.models  # noqa: F401  (registers tables)
+    import core.project_access  # noqa: F401
     from core.accounts import registered_projects
     try:
         with engine.begin() as conn:
-            AccountBase.metadata.create_all(conn)
+            _create_or_update_tables(conn, metadata=AccountBase.metadata)
             _create_or_update_tables(conn)
         for project in registered_projects():
             with _project_engine(engine, project).begin() as conn:

@@ -15,5 +15,8 @@ APP_SECRET = os.getenv("APP_SECRET", "")
 # Owner login. Empty = no password (only for local runs).
 OWNER_PASSWORD = os.getenv("OWNER_PASSWORD", "")
 
+PLATFORM_ADMIN_ACCOUNT_ID = os.getenv("PLATFORM_ADMIN_ACCOUNT_ID", "").strip()
+TRIAL_DAYS = max(0, int(os.getenv("FINBOARD_TRIAL_DAYS") or "0"))
+
 TIMEZONE = os.getenv("SCHEDULER_TIMEZONE", "Europe/Moscow")
 SYNC_HOUR = int(os.getenv("SYNC_HOUR", "6"))

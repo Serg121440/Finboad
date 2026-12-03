@@ -7,19 +7,15 @@ import streamlit as st
 
 from core.db import session
 from core.models import Cabinet
-from dashboard.common import MP_NAMES, cabinets_df, cabinet_label, data_changed, rub
+from dashboard.common import MP_NAMES, access, cabinets_df, cabinet_label, data_changed, rub
 from pnl import ozon as ozon_pnl
 from pnl import wb as wb_pnl
 from sync import store
 from sync.runner import Run
 
 
-def render():
-    st.title("Загрузка отчётов")
-    st.caption("Обычно данные приходят по API. Файл заменяет данные кабинета за те же дни (Ozon) или тот же "
-               "отчёт (WB), поэтому повторная загрузка не задваивает суммы.")
-    cabs = cabinets_df()
-    with st.expander("Добавить кабинет для загрузки файлов", expanded=cabs.empty), st.form("file_cabinet"):
+def _add_cabinet(expanded: bool):
+    with st.expander("Добавить кабинет для загрузки файлов", expanded=expanded), st.form("file_cabinet"):
         market = st.radio("Маркетплейс", list(MP_NAMES), format_func=MP_NAMES.get, horizontal=True)
         name = st.text_input("Название кабинета", max_chars=200)
         if st.form_submit_button("Добавить кабинет", type="primary"):
@@ -30,7 +26,20 @@ def render():
                     s.add(Cabinet(marketplace=market, name=name.strip()))
                 data_changed()
                 st.rerun()
+
+
+def render():
+    acc = access()
+    if not acc.can_upload:
+        st.stop()
+    st.title("Загрузка отчётов")
+    st.caption("Обычно данные приходят по API. Файл заменяет данные кабинета за те же дни (Ozon) или тот же "
+               "отчёт (WB), поэтому повторная загрузка не задваивает суммы.")
+    cabs = cabinets_df()
+    if acc.can_manage_settings:
+        _add_cabinet(cabs.empty)
     if cabs.empty:
+        st.info("Доступных кабинетов для загрузки пока нет.")
         return
     labels = {cabinet_label(r): r for _, r in cabs.iterrows()}
     cab = labels[st.selectbox("Кабинет", list(labels))]

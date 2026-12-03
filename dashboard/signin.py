@@ -93,9 +93,14 @@ def _personal_login():
         if st.form_submit_button("Войти", type="primary", width="stretch"):
             account = accounts.authenticate(login, password)
             if account is not None:
-                st.session_state["account_id"] = account.project_id
-                st.rerun()
+                _enter_account(account)
             st.error("Вход не выполнен. Проверьте логин и пароль или повторите попытку позже.")
+
+
+def _enter_account(account: accounts.Identity):
+    st.session_state["account_id"] = account.project_id
+    st.session_state["account_version"] = account.login_version
+    st.rerun()
 
 
 def _register():
@@ -118,8 +123,7 @@ def _register():
                 logging.getLogger(__name__).exception("Registration could not create the workspace")
                 st.error("Не удалось создать проект. Попробуйте позже.")
             else:
-                st.session_state["account_id"] = account.project_id
-                st.rerun()
+                _enter_account(account)
 
 
 def _existing_project(local_project: bool):

@@ -187,10 +187,10 @@ def render():
             api, report = st.columns(2)
             if api.button("Подключить кабинет", type="primary"):
                 go("cabinets")
-            if report.button("Загрузить отчёт"):
+            if can_go("uploads") and report.button("Загрузить отчёт"):
                 go("uploads")
         else:
-            st.info("По этой ссылке пока нет доступных кабинетов.")
+            st.info("Доступных кабинетов пока нет.")
         return
     res = result_for(f)
     facts, orders, fixed = res.facts, res.orders, res.fixed

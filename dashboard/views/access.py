@@ -9,10 +9,13 @@ from sqlalchemy import select
 
 from core.db import LEGACY_PROJECT, current_project, session
 from core.models import ShareLink, now_msk
-from dashboard.common import cabinets_df, cabinet_label, hash_token, new_share_token
+from dashboard.common import access, cabinets_df, cabinet_label, hash_token, new_share_token
 
 
 def render():
+    acc = access()
+    if not acc.owner or not acc.project_active:
+        st.stop()
     st.title("Доступ по ссылке")
     st.caption("Ссылка открывает «Финансовый результат», «ОПиУ», «Товары» и «Рекламу» только на чтение — без "
                "настроек, ключей и редактирования. Ссылку можно отозвать в любой момент.")
