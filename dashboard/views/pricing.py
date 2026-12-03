@@ -20,11 +20,14 @@ from pnl.pricing import PriceScenario
 from pnl.tariffs import OZON_SCHEMES, WB_SCHEMES, subject_key
 
 PERCENT_FORMAT = "%.6g"  # Strip trailing zeroes in the widget while retaining the returned value.
+CUSTOM_PRICE = "При своей цене"
 PRICE_MODES = {
     "При средней цене": "Средняя",
     "При цене безубыточности": "Безубыточность",
     "При целевой цене": "Целевая",
+    CUSTOM_PRICE: "Своя цена",
 }
+UNIT_BASIS_KEY = "price_unit_basis"
 
 
 def _product_label(sku: str, article: str, name: str) -> str:
@@ -183,26 +186,56 @@ def _excel_unit_report(choices: pd.DataFrame, history: pd.DataFrame, costs: pd.S
                     ("Расходы на выкуп", pd.DataFrame(costs_rows, columns=costs_columns))], header)
 
 
-def _show_unit_budget(scenario: PriceScenario, prices: dict[str, Decimal | None], target: Decimal) -> None:
+def _price_in_rubles(price: Decimal) -> str:
+    if price == price.to_integral_value():
+        return rub(price)
+    return f"{price:,.2f}".replace(",", " ").replace(".", ",") + " ₽"
+
+
+def _show_unit_budget(scenario: PriceScenario, prices: dict[str, Decimal | None], target: Decimal,
+                      product_key: str) -> Decimal | None:
     available = {label: price for label, price in prices.items() if price is not None}
+    options = [*available, CUSTOM_PRICE]
+    custom_price = None
     with card():
         heading, control = st.columns([1.2, 1.8], vertical_alignment="center")
         heading.markdown("**Расходы на один выкуп**")
-        key = "price_unit_basis"
-        if st.session_state.get(key) not in available:
-            st.session_state[key] = "При средней цене"
-        mode = control.segmented_control("Цена для разбивки расходов", list(available),
-                                         format_func=PRICE_MODES.__getitem__, key=key,
+        if st.session_state.get(UNIT_BASIS_KEY) not in options:
+            st.session_state[UNIT_BASIS_KEY] = "При средней цене"
+        mode = control.segmented_control("Цена для разбивки расходов", options,
+                                         format_func=PRICE_MODES.__getitem__, key=UNIT_BASIS_KEY,
                                          label_visibility="collapsed") or "При средней цене"
-        price = available[mode]
+        if mode == CUSTOM_PRICE:
+            key = f"price_manual_{product_key}"
+            saved_key = f"saved_{key}"
+            breakeven = available.get("При цене безубыточности")
+            default = float(breakeven or available["При средней цене"])
+            # Keep the draft when the input is hidden while viewing another scenario.
+            price_input, _ = st.columns([1, 2])
+            value = price_input.number_input("Своя цена продавца, ₽", min_value=0.01, step=1.0, format="%.2f",
+                                             value=st.session_state.get(saved_key, max(0.01, round(default, 2))), key=key)
+            st.session_state[saved_key] = value
+            custom_price = Decimal(str(value)).quantize(Decimal("0.01"))
+            price = custom_price
+            if breakeven is not None:
+                diff = price - breakeven
+                direction = "выше" if diff > 0 else "ниже"
+                st.caption(f"На {_price_in_rubles(abs(diff))} {direction} цены безубыточности" if diff
+                           else "Совпадает с ценой безубыточности")
+        else:
+            price = available[mode]
         lines = scenario.breakdown(price)
         profit = sum(lines.values())
+        profit_label = "Убыток на выкуп" if profit < 0 else "Прибыль на выкуп"
+        profit_amount = "меньше 1 ₽" if profit and not round(profit) else rub(abs(profit))
         expenses = price - profit
         budget = price * (1 - target)
         gap = budget - expenses
         shown_gap = abs(round(budget) - round(expenses))
         gap_label = rub(shown_gap) if shown_gap else "меньше 1 ₽"
-        if gap < 0:
+        if target == 0 and 0 <= gap < 1:
+            tone, status = "", "На границе безубыточности"
+        elif gap < 0:
             tone, status = "neg", f"Перебор · {gap_label}"
         elif gap > 0:
             tone, status = "pos", f"В норме · запас {gap_label}"
@@ -222,7 +255,8 @@ def _show_unit_budget(scenario: PriceScenario, prices: dict[str, Decimal | None]
         segments = "".join(f'<i style="width:{value / scale * 100:.4f}%;background:{color}"></i>'
                            for _, value, color in parts)
         legend = "".join(f'<span><i style="background:{color}" aria-hidden="true"></i>'
-                         f'{label} <strong>{rub(value)} · {pct(value / price)}</strong></span>'
+                         f'{label} <strong>{rub(value) if round(value) else "меньше 1 ₽"} · '
+                         f'{pct(value / price)}</strong></span>'
                          for label, value, color in parts)
         over_price_mark = ""
         marks = "Штриховая отметка — лимит расходов."
@@ -238,7 +272,8 @@ def _show_unit_budget(scenario: PriceScenario, prices: dict[str, Decimal | None]
         st.html(f"""
         <section class="fb-unit-breakdown" aria-label="Разбивка расходов по сценарию">
           <div class="fb-unit-totals">
-            <span>Цена выкупа <strong>{rub(price)}</strong></span>
+            <span>Цена продавца <strong>{_price_in_rubles(price) if custom_price is not None else rub(price)}</strong></span>
+            <span>{profit_label} <strong>{profit_amount}</strong></span>
             <span>Маржа по сценарию <strong>{pct(profit / price)}</strong></span>
           </div>
           <div class="fb-stack fb-unit-bar" aria-hidden="true">{segments}
@@ -254,11 +289,18 @@ def _show_unit_budget(scenario: PriceScenario, prices: dict[str, Decimal | None]
           </div>
         </section>
         """)
+    return custom_price
 
 
-def _show_prices(summary, scenario: PriceScenario, actual_price: Decimal, target: Decimal) -> None:
+def _show_prices(summary, scenario: PriceScenario, actual_price: Decimal, target: Decimal, product_key: str) -> None:
     prices = _prices(scenario, actual_price, target)
     breakeven, goal = prices["При цене безубыточности"], prices["При целевой цене"]
+    same_price = breakeven is not None and goal == breakeven
+    title = "Цена безубыточности · маржа 0 %" if target == 0 else f"Цена для маржи {pct(target)}"
+    floor_reference = ""
+    if target > 0 and not same_price:
+        floor_reference = ('<div class="fb-price-reference-row">'
+                           f'<span>Цена безубыточности</span><strong>{rub(breakeven)}</strong></div>')
     profit_at_actual = sum(scenario.breakdown(actual_price).values())
     result_tone = ""
     at_average = "Около 0 ₽ на выкуп"
@@ -275,12 +317,14 @@ def _show_prices(summary, scenario: PriceScenario, actual_price: Decimal, target
         direction = "выше" if difference > 0 else "ниже"
         goal_note = (f"На {rub(abs(difference))} {direction} средней цены" if difference
                      else "Совпадает со средней ценой")
+        if same_price and target > 0:
+            goal_note += " · совпадает с безубыточностью при округлении"
 
     summary.html(f"""
     <section class="fb-price-result" aria-label="Результат расчёта цены">
       <div class="fb-price-grid">
         <div class="fb-price-target">
-          <span class="fb-price-target-label">Цена для маржи {pct(target)}</span>
+          <span class="fb-price-target-label">{title}</span>
           <strong class="fb-price-target-value">{rub(goal)}</strong>
           <span class="fb-price-target-note">{goal_note}</span>
         </div>
@@ -289,15 +333,19 @@ def _show_prices(summary, scenario: PriceScenario, actual_price: Decimal, target
             <span>Средняя цена выкупа</span><strong>{rub(actual_price)}</strong>
             <span class="fb-price-at-average {result_tone}">{at_average} по сценарию</span>
           </div>
-          <div class="fb-price-reference-row">
-            <span>Цена безубыточности</span><strong>{rub(breakeven)}</strong>
-          </div>
+          {floor_reference}
         </div>
       </div>
     </section>
     """)
 
-    _show_unit_budget(scenario, prices, target)
+    if same_price:
+        prices.pop("При целевой цене")
+        if st.session_state.get(UNIT_BASIS_KEY) == "При целевой цене":
+            st.session_state[UNIT_BASIS_KEY] = "При цене безубыточности"
+    custom_price = _show_unit_budget(scenario, prices, target, product_key)
+    if custom_price is not None:
+        prices[CUSTOM_PRICE] = custom_price
     columns = {}
     for label, price in prices.items():
         if price is None:
@@ -305,6 +353,8 @@ def _show_prices(summary, scenario: PriceScenario, actual_price: Decimal, target
         lines = scenario.breakdown(price)
         profit = sum(lines.values())
         columns[label] = {key: rub(value) for key, value in lines.items()}
+        if label == CUSTOM_PRICE:
+            columns[label]["Цена продавца"] = _price_in_rubles(price)
         columns[label]["Прибыль до постоянных расходов"] = rub(profit)
         columns[label]["Маржа"] = pct(profit / price)
     with st.expander("Таблица расходов на один выкуп"):
@@ -398,7 +448,8 @@ def render() -> None:
         has_row = row is not None and not unavailable
         cols = st.columns(3 if has_row else 2)
         margin_pct = cols[0].number_input("Целевая маржа, %", 0.0, 100.0, 15.0, step=1.0,
-                                           format=PERCENT_FORMAT, key="price_target_margin")
+                                           format=PERCENT_FORMAT, key="price_target_margin",
+                                           help="При марже 0 % цель совпадает с ценой безубыточности.")
         drr_pct = cols[1].number_input("Плановый ДРР, % выручки", 0.0, 100.0, 10.0, step=1.0,
                                         format=PERCENT_FORMAT, key="price_target_drr",
                                         help="Доля рекламных расходов в выручке для новой цены.")
@@ -426,7 +477,7 @@ def render() -> None:
 
     if scenario is None:
         return
-    _show_prices(summary, scenario, Decimal(str(row.revenue)) / Decimal(str(row.net_qty)), target)
+    _show_prices(summary, scenario, Decimal(str(row.revenue)) / Decimal(str(row.net_qty)), target, f"{cabinet_id}_{sku}")
     with st.expander("Как считаем цену"):
         st.markdown(
             "- Комиссия, эквайринг, налоги и реклама считаются как доли цены продавца. Комиссия зависит от "
