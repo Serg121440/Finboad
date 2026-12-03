@@ -13,6 +13,7 @@ import requests
 STAT_URL = "https://statistics-api.wildberries.ru"
 FIN_URL = "https://finance-api.wildberries.ru"
 ADV_URL = "https://advert-api.wildberries.ru"
+COMMON_URL = "https://common-api.wildberries.ru"
 
 PING = {
     "Статистика": STAT_URL + "/ping",
@@ -82,6 +83,11 @@ class WbClient:
             except requests.RequestException as e:
                 out[name] = type(e).__name__
         return out
+
+    def commission_tariffs(self) -> list[dict]:
+        """Base commissions by product subject and sales model."""
+        data = self._get(COMMON_URL + "/api/v1/tariffs/commission", {"locale": "ru"}, retries=1, pause_429=0)
+        return data.get("report", []) if isinstance(data, dict) else []
 
     # ── finance ──────────────────────────────────────────────────────────────
 

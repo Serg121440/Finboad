@@ -212,7 +212,7 @@ def show_period(d0: date, d1: date, key: str = "flt"):
         st.session_state.pop(k, None)
 
 
-def period_filters(key: str = "flt") -> Filters | None:
+def period_filters(key: str = "flt", *, single_cabinet: bool = False) -> Filters | None:
     """Period and cabinets on top of a report, shared by all report pages; the owner also sees
     which days are loaded and can load the period from the marketplace APIs."""
     cabs = cabinets_df()
@@ -222,7 +222,6 @@ def period_filters(key: str = "flt") -> Filters | None:
     month = (date.today().replace(day=1), max(date.today().replace(day=1), date.today() - timedelta(days=1)))
     _remembered(f"{key}_period", default_period(), lambda v: v in PERIODS)
     _remembered(f"{key}_range", month, lambda v: isinstance(v, tuple) and len(v) == 2)
-    _remembered(f"{key}_cabs", list(labels), lambda v: all(x in labels for x in v))
     acc = st.session_state.get("access")
     owner = acc is not None and acc.owner
     with card():
@@ -239,8 +238,16 @@ def period_filters(key: str = "flt") -> Filters | None:
             d0, d1 = rng
         else:
             c2.date_input("Даты", value=(d0, d1), format="DD.MM.YYYY", disabled=True, key=f"{key}_ro_{choice}")
-        sel = c3.multiselect("Кабинеты", list(labels), key=f"{key}_cabs", on_change=_keep, args=(f"{key}_cabs",))
-        ids = [labels[x] for x in sel] or list(labels.values())
+        if single_cabinet:
+            cab_key = f"{key}_cab"
+            _remembered(cab_key, next(iter(labels)), lambda v: v in labels)
+            selected = c3.selectbox("Кабинет", list(labels), key=cab_key, on_change=_keep, args=(cab_key,))
+            ids = [labels[selected]]
+        else:
+            cab_key = f"{key}_cabs"
+            _remembered(cab_key, list(labels), lambda v: all(x in labels for x in v))
+            sel = c3.multiselect("Кабинеты", list(labels), key=cab_key, on_change=_keep, args=(cab_key,))
+            ids = [labels[x] for x in sel] or list(labels.values())
         if owner:
             _load_block(c4, d0, d1, ids, {v: k for k, v in labels.items()})
     return Filters(d0, d1, ids, cabs)

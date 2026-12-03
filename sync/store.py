@@ -1,12 +1,12 @@
 """Idempotent writes: a re-sync of the same period replaces rows instead of duplicating them."""
 
-from datetime import date
+from datetime import date, datetime
 
 from sqlalchemy import and_, delete, select
 
 from core.db import session
 from core.models import (
-    AdCampaign, AdSpend, LedgerEntry, OrderLine, Product, SyncCursor,
+    AdCampaign, AdSpend, CommissionTariff, LedgerEntry, OrderLine, Product, SyncCursor,
 )
 
 CHUNK = 2000
@@ -93,6 +93,24 @@ def upsert_products(cabinet_id: int, products: list[dict]) -> int:
             if p.get("card_cost") is not None:
                 obj.card_cost = p["card_cost"] or None
     return len(products)
+
+
+def replace_commission_tariffs(cabinet_id: int, rates: list[dict], fetched_at: datetime) -> int:
+    """Replace the latest successful cabinet snapshot in one transaction."""
+    if not rates:
+        raise ValueError("Площадка не вернула ставки комиссии")
+    unique = {}
+    for row in rates:
+        key = row["target"], row["scheme"]
+        if key in unique and unique[key] != row:
+            raise ValueError("Площадка вернула разные ставки для одного товара и схемы")
+        unique[key] = row
+    with session() as s:
+        s.execute(delete(CommissionTariff).where(CommissionTariff.cabinet_id == cabinet_id))
+        rows = [dict(row, cabinet_id=cabinet_id, fetched_at=fetched_at) for row in unique.values()]
+        for i in range(0, len(rows), CHUNK):
+            s.bulk_insert_mappings(CommissionTariff, rows[i:i + CHUNK])
+    return len(rows)
 
 
 def unknown_skus(cabinet_id: int) -> list[str]:

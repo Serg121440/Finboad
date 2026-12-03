@@ -18,6 +18,7 @@ from core.db import session
 from core.models import Cabinet, LegalEntity, SyncRun, now_msk
 from pnl import ozon as ozon_pnl
 from pnl import wb as wb_pnl
+from pnl.tariffs import ozon_rates, wb_rates
 from sources.ozon_api import PerformanceClient, SellerClient
 from sources.wb_api import WbClient
 from sync import store
@@ -76,6 +77,20 @@ class Run:
 
     def fail(self, message: str):
         self.update(status="error", message=message[-4000:], finished_at=now_msk())
+
+
+def _sync_commissions(cabinet_id: int, load_rates, result: dict) -> None:
+    today = now_msk().date()
+    run = Run(cabinet_id, "tariffs", today, today)
+    try:
+        rates = load_rates()
+        count = store.replace_commission_tariffs(cabinet_id, rates, now_msk())
+    except Exception as e:
+        run.fail(str(e))
+        log.exception("commission tariffs for cabinet %s", cabinet_id)
+        return
+    run.done(count)
+    result["tariffs"] = count
 
 
 # ── Ozon ─────────────────────────────────────────────────────────────────────
@@ -137,17 +152,28 @@ def sync_ozon(cab: Cabinet, keys: dict, date_from: date, date_to: date, streams)
     except Exception:
         log.exception("seller info for cabinet %s", cab.id)
 
+    prices = None
+    if "tariffs" in streams:
+        def load_rates():
+            nonlocal prices
+            prices = seller.price_items()
+            return ozon_rates(prices)
+
+        _sync_commissions(cab.id, load_rates, result)
+
     if "products" in streams:
         run = Run(cab.id, "products", date_from, date_to)
         try:
             products = seller.products()
+            costs = None
             try:
-                costs = seller.net_prices()
+                if prices is not None or "tariffs" not in streams:
+                    costs = seller.net_prices(items=prices)
             except Exception:
                 log.exception("net_price for cabinet %s", cab.id)
-                costs = {}
-            for p in products:
-                p["card_cost"] = costs.get(p["offer_id"], 0.0)
+            if costs is not None:
+                for p in products:
+                    p["card_cost"] = costs.get(p["offer_id"], 0.0)
             n = store.upsert_products(cab.id, products)
             run.done(n)
             result["products"] = n
@@ -265,6 +291,9 @@ def sync_wb(cab: Cabinet, keys: dict, date_from: date, date_to: date, streams) -
     client = WbClient(keys["token"])
     result = {}
 
+    if "tariffs" in streams:
+        _sync_commissions(cab.id, lambda: wb_rates(client.commission_tariffs()), result)
+
     if "accruals" in streams:
         run = Run(cab.id, "accruals", date_from, date_to)
         try:
@@ -329,7 +358,7 @@ def sync_wb(cab: Cabinet, keys: dict, date_from: date, date_to: date, streams) -
 
 # ── entry points ─────────────────────────────────────────────────────────────
 
-ALL_STREAMS = ("products", "accruals", "orders", "ads")
+ALL_STREAMS = ("products", "accruals", "orders", "ads", "tariffs")
 
 
 def default_window(cab: Cabinet) -> tuple[date, date]:
