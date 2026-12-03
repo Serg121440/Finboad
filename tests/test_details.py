@@ -5,7 +5,7 @@ from datetime import date
 import pandas as pd
 import pytest
 
-from pnl.engine import DETAIL_LINES, Data, compute
+from pnl.engine import DETAIL_LINES, Data, compute, daily_totals
 
 
 def _data(ledger: list[dict], selected=None) -> Data:
@@ -66,6 +66,19 @@ def test_breakdown_groups_by_category_and_type_inside_period():
 def test_breakdown_keeps_selected_cabinets_only():
     det = compute(_data(LEDGER, selected=[2])).details
     assert set(det["cabinet_id"]) == {2}
+
+
+def test_daily_product_totals_keep_selected_cabinets_of_same_entity_only():
+    d = _data([_row(1, 24, "ads_mp", -100.0, "Оплата за клик", "s1"),
+               _row(2, 24, "ads_mp", -900.0, "Оплата за клик", "s2")], selected=[1])
+    d.orders = pd.DataFrame([
+        {"cabinet_id": i, "date": date(2026, 10, 24), "sku": f"s{i}", "qty": qty,
+         "amount": amount, "cancelled": False}
+        for i, qty, amount in [(1, 2, 400), (2, 9, 8900)]])
+    columns = ["ordered_qty", "ordered_sum", "ads"]
+    assert daily_totals(d)[columns].sum().tolist() == [2, 400, -100]
+    d.extra["selected"] = [1, 2]
+    assert daily_totals(d)[columns].sum().tolist() == [11, 9300, -1000]
 
 
 def test_period_with_ads_but_no_accruals():

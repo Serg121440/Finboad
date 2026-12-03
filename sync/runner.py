@@ -13,8 +13,9 @@ from datetime import date, datetime, timedelta
 
 from sqlalchemy import select
 
+from core.accounts import registered_projects
 from core.crypto import decrypt
-from core.db import session
+from core.db import LEGACY_PROJECT, current_project, project_scope, session
 from core.models import Cabinet, LegalEntity, SyncRun, now_msk
 from pnl import ozon as ozon_pnl
 from pnl import wb as wb_pnl
@@ -29,7 +30,7 @@ REFRESH_DAYS = 14          # re-read this many recent days on every incremental 
 DEFAULT_HISTORY_DAYS = 90  # first load when the cabinet has no explicit start date
 ORDER_STATUS_DAYS = 45     # orders are re-read this far back daily: delivered / cancelled come later
 _LOCK = threading.Lock()
-_running: set[int] = set()
+_running: set[tuple[str, int]] = set()
 _ENTITY_LOCK = threading.Lock()  # find-or-create by INN must not race between cabinets
 _ctx = threading.local()  # .trigger: "auto" for the daily schedule, else "manual"
 
@@ -373,10 +374,11 @@ def default_window(cab: Cabinet) -> tuple[date, date]:
 
 def sync_cabinet(cabinet_id: int, date_from: date | None = None, date_to: date | None = None,
                  streams=ALL_STREAMS) -> dict:
+    key = current_project(), cabinet_id
     with _LOCK:
-        if cabinet_id in _running:
+        if key in _running:
             return {"skipped": "уже идёт загрузка"}
-        _running.add(cabinet_id)
+        _running.add(key)
     try:
         with session() as s:
             cab = s.get(Cabinet, cabinet_id)
@@ -392,29 +394,32 @@ def sync_cabinet(cabinet_id: int, date_from: date | None = None, date_to: date |
         return res
     finally:
         with _LOCK:
-            _running.discard(cabinet_id)
+            _running.discard(key)
 
 
 def start_background(cabinet_id: int, date_from=None, date_to=None, streams=ALL_STREAMS) -> bool:
+    project = current_project()
     if is_running(cabinet_id):
         return False
 
     def work():
         try:
-            sync_cabinet(cabinet_id, date_from, date_to, streams)
+            with project_scope(project):
+                sync_cabinet(cabinet_id, date_from, date_to, streams)
         except Exception:
-            log.exception("sync cabinet %s failed", cabinet_id)
+            log.exception("sync cabinet %s in project %s failed", cabinet_id, project)
 
     threading.Thread(target=work, daemon=True, name=f"sync-{cabinet_id}").start()
     return True
 
 
 def is_running(cabinet_id: int) -> bool:
+    key = current_project(), cabinet_id
     with _LOCK:
-        return cabinet_id in _running
+        return key in _running
 
 
-def sync_all() -> None:
+def _sync_project() -> None:
     with session() as s:
         ids = [c.id for c in s.scalars(select(Cabinet).where(Cabinet.active.is_(True), Cabinet.secrets != ""))]
     _ctx.trigger = "auto"
@@ -429,6 +434,15 @@ def sync_all() -> None:
                 log.exception("scheduled sync of cabinet %s failed", cid)
     finally:
         _ctx.trigger = "manual"
+
+
+def sync_all() -> None:
+    for project in [LEGACY_PROJECT, *registered_projects()]:
+        try:
+            with project_scope(project):
+                _sync_project()
+        except Exception:
+            log.exception("scheduled sync of project %s failed", project)
 
 
 def check_keys(marketplace: str, keys: dict) -> dict[str, str]:

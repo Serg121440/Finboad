@@ -5,7 +5,7 @@ from datetime import date
 import pandas as pd
 from sqlalchemy import case, func, select
 
-from core.db import engine as db_engine
+from core.db import project_engine
 from core.models import (
     AdCampaign, AdSpend, Cabinet, CostOfGoods, FixedCost, LedgerEntry, LegalEntity,
     OrderLine, Product, TaxSetting,
@@ -14,7 +14,7 @@ from pnl.engine import Data
 
 
 def _frame(stmt, columns: list[str]) -> pd.DataFrame:
-    with db_engine.connect() as conn:
+    with project_engine().connect() as conn:
         df = pd.read_sql(stmt, conn)
     for c in columns:
         if c not in df:
@@ -23,7 +23,7 @@ def _frame(stmt, columns: list[str]) -> pd.DataFrame:
 
 
 def load(date_from: date, date_to: date, cabinet_ids: list[int] | None = None) -> Data:
-    """Data for [date_from, date_to] plus everything since Jan 1 of date_from's year."""
+    """Data in the current project from Jan 1 of date_from's year through date_to."""
     start = date(date_from.year, 1, 1)
 
     cabs = _frame(select(Cabinet.id, Cabinet.marketplace, Cabinet.name, Cabinet.entity_id,

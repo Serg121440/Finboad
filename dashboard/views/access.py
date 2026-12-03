@@ -7,7 +7,7 @@ import pandas as pd
 import streamlit as st
 from sqlalchemy import select
 
-from core.db import session
+from core.db import LEGACY_PROJECT, current_project, session
 from core.models import ShareLink, now_msk
 from dashboard.common import cabinets_df, cabinet_label, hash_token, new_share_token
 
@@ -38,7 +38,9 @@ def render():
         h = st.context.headers
         host = h.get("X-Forwarded-Host") or h.get("Host") or "<адрес дашборда>"
         proto = h.get("X-Forwarded-Proto") or ("http" if host.startswith(("localhost", "127.")) else "https")
-        st.code(f"{proto}://{host}/?share={st.session_state['new_token']}", language=None)
+        project = current_project()
+        scope = f"&project={project}" if project != LEGACY_PROJECT else ""
+        st.code(f"{proto}://{host}/?share={st.session_state['new_token']}{scope}", language=None)
 
     with session() as s:
         links = s.scalars(select(ShareLink).order_by(ShareLink.id.desc())).all()

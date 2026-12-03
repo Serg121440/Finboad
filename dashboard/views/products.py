@@ -13,7 +13,7 @@ import pandas as pd
 import streamlit as st
 
 from dashboard.common import (
-    MP_NAMES, Filters, daily_totals_for, data_version, hide_cogs_columns, pct, result_for, period_filters,
+    MP_NAMES, Filters, daily_totals_for, data_version, hide_cogs_columns, pct, project_bound, result_for, period_filters,
     rub, summarize, with_names,
 )
 from dashboard import selection
@@ -360,6 +360,7 @@ def render():
 
 
 @st.fragment
+@project_bound
 def _all_products(f, g: pd.DataFrame, issues, limit: float):
     """The table with its filters and the card. A fragment: a click on a row, a search or a filter reruns
     only this part, not the period's P&L, the overview and the charts above (on 4 cabinets that took 15–20 s)."""
@@ -586,6 +587,7 @@ def _hide_cogs_rows(df: pd.DataFrame) -> pd.DataFrame:
 
 
 @st.dialog("Карточка товара", width="large")
+@project_bound
 def _card_dialog(row: pd.Series, f, base: str):
     """The card over the table: the place in the table stays, the same on a phone and a desktop."""
     product_card(row, f, base)
