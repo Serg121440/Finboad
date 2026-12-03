@@ -181,6 +181,45 @@ def inject_css():
       .fb-kpi-delta.up {{ color: {SUCCESS}; }}
       .fb-kpi-delta.down {{ color: {DANGER}; }}
 
+      .st-key-price-search {{
+        background: linear-gradient(110deg, {HOVER}, transparent), {SURFACE};
+        border: 1px solid color-mix(in srgb, {ACCENT} 34%, transparent) !important;
+        border-radius: 14px; padding: 14px 18px !important;
+      }}
+      .st-key-price-search [data-testid="stWidgetLabel"] p {{ font-size: 16px; font-weight: 650; }}
+
+      .fb-price-result {{
+        container: fb-price / inline-size; overflow: hidden; border-radius: 16px;
+        background: {SURFACE}; border: 1px solid {LINE}; box-shadow: {SHADOW};
+      }}
+      .fb-price-grid {{ display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }}
+      .fb-price-target {{
+        color: #fff; padding: 20px 24px; display: grid; align-content: center; gap: 7px;
+        background: linear-gradient(115deg, #332A8C, {ACCENT});
+      }}
+      .fb-price-target-label {{ font-size: 14px; font-weight: 600; }}
+      .fb-price-target-value {{
+        font-size: clamp(30px, 6cqi, 50px); line-height: 1.08; letter-spacing: -.035em;
+        font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+      }}
+      .fb-price-target-note {{ font-size: 13px; color: #ECEBFF; }}
+      .fb-price-reference {{ padding: 16px 24px; display: grid; align-content: center; gap: 12px; }}
+      .fb-price-reference-row {{
+        display: flex; align-items: baseline; justify-content: space-between;
+        flex-wrap: wrap; column-gap: 12px; font-size: 14px;
+      }}
+      .fb-price-reference-row strong {{ font-variant-numeric: tabular-nums; font-size: 18px; }}
+      .fb-price-reference-row + .fb-price-reference-row {{ border-top: 1px solid {LINE}; padding-top: 10px; }}
+      .fb-price-at-average {{
+        flex: 0 0 100%; font-size: 13px; color: {MUTED}; font-variant-numeric: tabular-nums;
+      }}
+      .fb-price-at-average.loss {{ color: color-mix(in srgb, {DANGER} 60%, currentColor); }}
+      .fb-price-at-average.gain {{ color: light-dark(#087354, #6EE7B7); }}
+      @container fb-price (max-width: 520px) {{
+        .fb-price-grid {{ grid-template-columns: minmax(0, 1fr); }}
+        .fb-price-target, .fb-price-reference {{ padding: 14px 16px; }}
+      }}
+
 
       /* «Финансовый результат»: the result panel, 100 ₽ of revenue, indicator strip, cabinets */
       .fb-top {{ display: flex; flex-wrap: wrap; gap: 20px; margin-bottom: 8px; }}
@@ -271,6 +310,28 @@ def inject_css():
       .fb-legend {{ display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: {MUTED}; }}
       .fb-legend span {{ display: inline-flex; align-items: center; gap: 6px; }}
       .fb-legend i {{ width: 10px; height: 10px; border-radius: 3px; }}
+
+      .fb-unit-breakdown {{ display: grid; gap: 12px; }}
+      .fb-unit-totals {{ display: flex; flex-wrap: wrap; gap: 6px 24px; font-size: 14px; }}
+      .fb-unit-bar {{ margin: 3px 1px 0; height: 18px; }}
+      .fb-unit-bar > i:last-of-type {{ border-radius: 0 7px 7px 0; }}
+      .fb-unit-bar > i:only-of-type {{ border-radius: 7px; }}
+      .fb-unit-bar > u {{ transform: translateX(-50%); z-index: 1; background: transparent; }}
+      .fb-unit-bar > u.fb-unit-limit-mark {{ border-left: 2px dashed currentColor; }}
+      .fb-unit-bar > u.fb-unit-price-mark {{ background: var(--fb-neg); }}
+      .fb-unit-marks {{ font-size: 12px; color: {MUTED}; }}
+      .fb-unit-legend {{ gap: 8px 18px; font-size: 13px; }}
+      .fb-unit-legend span {{ flex-wrap: wrap; gap: 4px 6px; }}
+      .fb-unit-legend i {{ flex: none; }}
+      .fb-unit-legend strong {{ color: currentColor; white-space: nowrap; }}
+      .fb-unit-signals {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 255px), 1fr)); gap: 10px; }}
+      .fb-unit-signal {{
+        display: grid; align-content: start; gap: 4px; background: var(--fb-soft);
+        border-radius: 10px; padding: 10px 12px; font-size: 13px;
+      }}
+      .fb-unit-signal.neg {{ background: var(--fb-negbg); color: var(--fb-neg); }}
+      .fb-unit-signal.pos {{ background: var(--fb-posbg); color: var(--fb-pos); }}
+      .fb-unit-signal strong {{ font-size: 14px; }}
 
       .fb-signal {{ padding: 2px 0 0; }}
       .fb-signal b {{ display: block; font-size: 14px; line-height: 1.35; font-weight: 600; }}

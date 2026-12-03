@@ -1,7 +1,7 @@
 """Price calculator for a single product in a marketplace cabinet."""
 
 from datetime import date, timedelta
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 from math import isfinite
 
 import pandas as pd
@@ -10,39 +10,57 @@ from sqlalchemy import select
 
 from core.db import session
 from core.models import CommissionTariff, SyncRun, now_msk
-from dashboard.common import data_version, loaded, num, pct, period_filters, result_for, rub
-from dashboard.quality import quality_block
-from dashboard.theme import card
+from dashboard.common import cabinet_label, data_version, loaded, num, pct, period_filters, result_for, rub
+from dashboard.quality import quality_block, status_line
+from dashboard.theme import ACCENT, ADS_COLOR, INFO, SPARE, WB_ACCENT, card
 from dashboard.views.products import product_table
+from dashboard.xlsx import MIME, to_xlsx
 from pnl.engine import NO_SKU, cogs_lines
 from pnl.pricing import PriceScenario
 from pnl.tariffs import OZON_SCHEMES, WB_SCHEMES, subject_key
 
+PERCENT_FORMAT = "%.6g"  # Strip trailing zeroes in the widget while retaining the returned value.
+PRICE_MODES = {
+    "При средней цене": "Средняя",
+    "При цене безубыточности": "Безубыточность",
+    "При целевой цене": "Целевая",
+}
 
-def _current_cost(f, row) -> float | None:
+
+def _product_label(sku: str, article: str, name: str) -> str:
+    parts = [article] if article and article != sku else []
+    if name and name not in (article, sku, f"SKU {sku} · нет в каталоге"):
+        parts.append(name)
+    return " · ".join([*parts, f"SKU {sku}"])
+
+
+def _current_costs(f, choices: pd.DataFrame) -> pd.Series:
     data = loaded(f.date_from, f.date_to, tuple(f.cabinet_ids), data_version())
-    item = pd.DataFrame([{"cabinet_id": row.cabinet_id, "article": row.article,
-                          "date": now_msk().date(), "qty": 1}])
-    cost = float(cogs_lines(data, item).loc[0, "cost"])
-    return cost if isfinite(cost) and cost >= 0 else None
+    items = choices[["article"]].assign(cabinet_id=f.cabinet_ids[0], date=now_msk().date(), qty=1)
+    costs = cogs_lines(data, items)["cost"].set_axis(choices.index)
+    return costs.where(costs.map(isfinite) & (costs >= 0))
 
 
-def _historical_tax_rate(res, entity_id, row) -> float | None:
+def _historical_tax_rates(res, cabinet_id, entity_id, history: pd.DataFrame) -> pd.Series:
     facts = res.facts
-    has_revenue = (facts["cabinet_id"] == row.cabinet_id) & (facts["sku"] == row.sku) & (facts["revenue"] > 0)
-    months = set(facts.loc[has_revenue, "month"])
+    sales = facts.loc[(facts["cabinet_id"] == cabinet_id) & (facts["revenue"] > 0), ["sku", "month"]]
     taxes = res.taxes
     known = taxes[(taxes["entity_id"] == entity_id) & ~taxes["note"].fillna("").str.contains("не считается")]
-    if not months or not months.issubset(known["month"]):
-        return None
-    return max(0.0, -(row.vat + row.tax) / row.revenue)
+    covered = sales["month"].isin(known["month"]).groupby(sales["sku"]).all()
+    revenue = history["revenue"].where(history["revenue"] > 0)
+    rates = (-(history["vat"] + history["tax"]) / revenue).clip(lower=0)
+    return rates.where(covered.reindex(rates.index, fill_value=False))
 
 
-def _commission_inputs(row, subject: object, key: str) -> tuple[Decimal, Decimal]:
+def _historical_commission(row) -> tuple[Decimal, Decimal]:
     # Keep the existing estimate for the combined historical charge when splitting it for display.
     actual_acquiring = -Decimal(str(row.acquiring)) / Decimal(str(row.revenue))
     actual_total = max(Decimal(0), -Decimal(str(row.commission)) / Decimal(str(row.revenue)))
-    actual_commission = actual_total - actual_acquiring
+    return actual_total - actual_acquiring, actual_acquiring
+
+
+def _commission_inputs(row, subject: object, key: str) -> tuple[Decimal, Decimal]:
+    actual_commission, actual_acquiring = _historical_commission(row)
     ozon = row.marketplace == "ozon"
     target = row.article if ozon else subject_key(subject)
     cabinet_id = int(row.cabinet_id)
@@ -76,127 +94,339 @@ def _commission_inputs(row, subject: object, key: str) -> tuple[Decimal, Decimal
     if mode == "По тарифу площадки" and tariff is not None:
         return Decimal(str(tariff)) / 100, max(Decimal(0), actual_acquiring)
     if mode == "Вручную":
+        default_commission = float(min(Decimal(100), max(Decimal(0), actual_commission * 100)))
         commission = st.number_input("Комиссия площадки без эквайринга, %",
                                      min_value=0.0, max_value=100.0,
-                                     value=float(min(Decimal(100), max(Decimal(0), actual_commission * 100))),
-                                     step=0.1, format="%.4f", key=f"{key}_manual_commission")
+                                     value=round(default_commission, 2),
+                                     step=0.1, format=PERCENT_FORMAT, key=f"{key}_manual_commission")
         return Decimal(str(commission)) / 100, max(Decimal(0), actual_acquiring)
     return actual_commission, actual_acquiring
 
 
-def _show_prices(scenario: PriceScenario, actual_price: Decimal, target: Decimal) -> None:
+def _scenario(row, rates: tuple[Decimal, Decimal], cost: float, tax: Decimal, drr: Decimal,
+              buyout: float) -> PriceScenario:
+    return PriceScenario(
+        commission_rate=rates[0], acquiring_rate=rates[1], tax_rate=tax, drr=drr,
+        unit_cost=Decimal(str(cost)), logistics_per_buyout=Decimal(str(max(0.0, -row.logistics / row.net_qty))),
+        other_per_buyout=Decimal(str(max(0.0, -(row.storage + row.penalties + row.services + row.other
+                                               + row.other_common) / row.net_qty))),
+        historical_buyout=Decimal(str(row.buyout_pct)) / 100, buyout=Decimal(str(buyout)) / 100,
+    )
+
+
+def _prices(scenario: PriceScenario, actual: Decimal, target: Decimal) -> dict[str, Decimal | None]:
     breakeven = scenario.minimum_price()
     goal = scenario.minimum_price(target)
-    current, floor, desired = st.columns(3)
-    current.metric("Средняя цена выкупа", rub(actual_price))
-    floor.metric("Цена безубыточности", rub(breakeven))
-    desired.metric("Цена для целевой маржи", rub(goal))
-    if breakeven is None:
-        st.warning("При заданных долях комиссии, налогов и ДРР положительная цена не покрывает расходы.")
-    elif goal is None:
-        st.warning("При заданных долях комиссии, налогов и ДРР достичь целевой маржи нельзя.")
+    return {"При средней цене": actual,
+            "При цене безубыточности": Decimal(breakeven) if breakeven is not None else None,
+            "При целевой цене": Decimal(goal) if goal is not None else None}
 
-    prices = {"При средней цене": actual_price}
-    if breakeven is not None:
-        prices["При цене безубыточности"] = Decimal(breakeven)
-    if goal is not None:
-        prices["При целевой цене"] = Decimal(goal)
+
+def _unavailable(row) -> str:
+    if row is None or row.net_qty <= 0 or row.revenue <= 0:
+        return "Нужны положительная выручка и выкупы за вычетом возвратов"
+    if not 0 < row.buyout_pct <= 100:
+        return "Нужен положительный процент выкупа"
+    return ""
+
+
+def _excel_unit_report(choices: pd.DataFrame, history: pd.DataFrame, costs: pd.Series, taxes: pd.Series,
+                       target: Decimal, drr: Decimal, fallback_tax: Decimal | None, header: list[str]) -> bytes:
+    prices_rows = []
+    costs_rows = []
+    costs_columns = ["Артикул", "Товар", "SKU", "Сценарий", "Цена продавца, ₽", "Комиссия площадки, ₽",
+                     "Эквайринг, ₽", "Логистика, ₽", "Прочие расходы МП, ₽", "Себестоимость, ₽",
+                     "Реклама, ₽", "Налоги и НДС, ₽", "Прибыль до постоянных расходов, ₽", "Маржа, %"]
+    for sku, article, name in choices.itertuples():
+        row = history.loc[sku] if sku in history.index else None
+        cost = costs[sku]
+        tax = taxes.get(sku, float("nan"))
+        tax_rate = Decimal(str(tax)) if pd.notna(tax) else fallback_tax
+        status = _unavailable(row)
+        actual = None
+        if row is not None and row.net_qty > 0 and row.revenue > 0:
+            actual = Decimal(str(row.revenue)) / Decimal(str(row.net_qty))
+        result = {"Артикул": article, "Товар": name, "SKU": sku, "Статус": status,
+                  "Выкупы за вычетом возвратов, шт": row.net_qty if row is not None else 0,
+                  "Выкуп, %": row.buyout_pct if row is not None else None,
+                  "Фактический ДРР, %": row.drr_rev if row is not None else None,
+                  "Себестоимость, ₽": cost, "Налоги и НДС, %": float(tax_rate * 100) if tax_rate is not None else None,
+                  "Средняя цена, ₽": float(actual) if actual is not None else None,
+                  "Цена безубыточности, ₽": None, "Целевая цена, ₽": None,
+                  "Прибыль при средней цене, ₽": None, "Маржа при средней цене, %": None}
+        prices_rows.append(result)
+        if status:
+            continue
+        if pd.isna(cost) or tax_rate is None:
+            missing = " и ".join(label for label, absent in (("себестоимости", pd.isna(cost)),
+                                                              ("ставки налога", tax_rate is None)) if absent)
+            result["Статус"] = f"Нет {missing}"
+            continue
+        scenario = _scenario(row, _historical_commission(row), cost, tax_rate, drr, row.buyout_pct)
+        prices = _prices(scenario, actual, target)
+        floor, goal = prices["При цене безубыточности"], prices["При целевой цене"]
+        result.update({"Цена безубыточности, ₽": int(floor) if floor is not None else None,
+                       "Целевая цена, ₽": int(goal) if goal is not None else None,
+                       "Статус": ("Расходы не покрываются" if floor is None
+                                  else "Целевая маржа недостижима" if goal is None else "Рассчитано")})
+        for label, price in prices.items():
+            if price is None:
+                continue
+            lines = scenario.breakdown(price)
+            profit = sum(lines.values())
+            margin = float(profit / price * 100)
+            if label == "При средней цене":
+                result["Прибыль при средней цене, ₽"] = float(profit)
+                result["Маржа при средней цене, %"] = margin
+            costs_rows.append([article, name, sku, label, *map(float, lines.values()), float(profit), margin])
+    return to_xlsx([("Цены и маржа", pd.DataFrame(prices_rows)),
+                    ("Расходы на выкуп", pd.DataFrame(costs_rows, columns=costs_columns))], header)
+
+
+def _show_unit_budget(scenario: PriceScenario, prices: dict[str, Decimal | None], target: Decimal) -> None:
+    available = {label: price for label, price in prices.items() if price is not None}
+    with card():
+        heading, control = st.columns([1.2, 1.8], vertical_alignment="center")
+        heading.markdown("**Расходы на один выкуп**")
+        key = "price_unit_basis"
+        if st.session_state.get(key) not in available:
+            st.session_state[key] = "При средней цене"
+        mode = control.segmented_control("Цена для разбивки расходов", list(available),
+                                         format_func=PRICE_MODES.__getitem__, key=key,
+                                         label_visibility="collapsed") or "При средней цене"
+        price = available[mode]
+        lines = scenario.breakdown(price)
+        profit = sum(lines.values())
+        expenses = price - profit
+        budget = price * (1 - target)
+        gap = budget - expenses
+        shown_gap = abs(round(budget) - round(expenses))
+        gap_label = rub(shown_gap) if shown_gap else "меньше 1 ₽"
+        if gap < 0:
+            tone, status = "neg", f"Перебор · {gap_label}"
+        elif gap > 0:
+            tone, status = "pos", f"В норме · запас {gap_label}"
+        else:
+            tone, status = "pos", "На лимите расходов"
+
+        parts = [
+            ("Комиссия и эквайринг", -lines["Комиссия площадки"] - lines["Эквайринг"], ACCENT),
+            ("Себестоимость", -lines["Себестоимость"], WB_ACCENT),
+            ("Логистика", -lines["Логистика"], INFO),
+            ("Реклама", -lines["Реклама"], ADS_COLOR),
+            ("Налоги и НДС", -lines["Налоги и НДС"], "#64748B"),
+            ("Прочие расходы МП", -lines["Прочие расходы МП"], SPARE),
+            ("Прибыль", profit, "var(--fb-pos)")]
+        parts = [(label, value, color) for label, value, color in parts if value > 0]
+        scale = max(price, expenses)
+        segments = "".join(f'<i style="width:{value / scale * 100:.4f}%;background:{color}"></i>'
+                           for _, value, color in parts)
+        legend = "".join(f'<span><i style="background:{color}" aria-hidden="true"></i>'
+                         f'{label} <strong>{rub(value)} · {pct(value / price)}</strong></span>'
+                         for label, value, color in parts)
+        over_price_mark = ""
+        marks = "Штриховая отметка — лимит расходов."
+        if expenses > price and budget < price:
+            over_price_mark = f'<u class="fb-unit-price-mark" style="left:{price / scale * 100:.4f}%"></u>'
+            marks += " Сплошная — цена выкупа."
+        drr_limit = scenario.drr_limit(price, target)
+        drr_label = "Целевая маржа недостижима даже при ДРР 0 %"
+        if drr_limit >= 0:
+            cap = (drr_limit * 100).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+            drr_label = f"Допустимый ДРР до {format(cap, 'f').rstrip('0').rstrip('.').replace('.', ',')} %"
+
+        st.html(f"""
+        <section class="fb-unit-breakdown" aria-label="Разбивка расходов по сценарию">
+          <div class="fb-unit-totals">
+            <span>Цена выкупа <strong>{rub(price)}</strong></span>
+            <span>Маржа по сценарию <strong>{pct(profit / price)}</strong></span>
+          </div>
+          <div class="fb-stack fb-unit-bar" aria-hidden="true">{segments}
+            <u class="fb-unit-limit-mark" style="left:{budget / scale * 100:.4f}%"></u>{over_price_mark}
+          </div>
+          <div class="fb-unit-marks">{marks}</div>
+          <div class="fb-legend fb-unit-legend">{legend}</div>
+          <div class="fb-unit-signals">
+            <div class="fb-unit-signal {tone}"><strong>{status}</strong>
+              <span>Расходы {rub(expenses)} · лимит {rub(budget)} для маржи {pct(target)}</span>
+            </div>
+            <div class="fb-unit-signal"><strong>{drr_label}</strong><span>Плановый ДРР {pct(scenario.drr)}</span></div>
+          </div>
+        </section>
+        """)
+
+
+def _show_prices(summary, scenario: PriceScenario, actual_price: Decimal, target: Decimal) -> None:
+    prices = _prices(scenario, actual_price, target)
+    breakeven, goal = prices["При цене безубыточности"], prices["При целевой цене"]
+    profit_at_actual = sum(scenario.breakdown(actual_price).values())
+    result_tone = ""
+    at_average = "Около 0 ₽ на выкуп"
+    if round(profit_at_actual) < 0:
+        result_tone, at_average = "loss", f"Убыток {rub(abs(profit_at_actual))} на выкуп"
+    elif round(profit_at_actual) > 0:
+        result_tone, at_average = "gain", f"Прибыль {rub(profit_at_actual)} на выкуп"
+
+    if goal is None:
+        goal_note = ("Расходы не покрываются при любой цене" if breakeven is None
+                     else "При этих условиях целевая маржа недостижима")
+    else:
+        difference = goal - round(actual_price)
+        direction = "выше" if difference > 0 else "ниже"
+        goal_note = (f"На {rub(abs(difference))} {direction} средней цены" if difference
+                     else "Совпадает со средней ценой")
+
+    summary.html(f"""
+    <section class="fb-price-result" aria-label="Результат расчёта цены">
+      <div class="fb-price-grid">
+        <div class="fb-price-target">
+          <span class="fb-price-target-label">Цена для маржи {pct(target)}</span>
+          <strong class="fb-price-target-value">{rub(goal)}</strong>
+          <span class="fb-price-target-note">{goal_note}</span>
+        </div>
+        <div class="fb-price-reference">
+          <div class="fb-price-reference-row">
+            <span>Средняя цена выкупа</span><strong>{rub(actual_price)}</strong>
+            <span class="fb-price-at-average {result_tone}">{at_average} по сценарию</span>
+          </div>
+          <div class="fb-price-reference-row">
+            <span>Цена безубыточности</span><strong>{rub(breakeven)}</strong>
+          </div>
+        </div>
+      </div>
+    </section>
+    """)
+
+    _show_unit_budget(scenario, prices, target)
     columns = {}
     for label, price in prices.items():
+        if price is None:
+            continue
         lines = scenario.breakdown(price)
         profit = sum(lines.values())
         columns[label] = {key: rub(value) for key, value in lines.items()}
         columns[label]["Прибыль до постоянных расходов"] = rub(profit)
         columns[label]["Маржа"] = pct(profit / price)
-    st.dataframe(pd.DataFrame(columns).rename_axis("На 1 выкуп").reset_index(), hide_index=True)
+    with st.expander("Таблица расходов на один выкуп"):
+        st.dataframe(pd.DataFrame(columns).rename_axis("На 1 выкуп").reset_index(), hide_index=True)
+
+
+def _product_inputs(f, row, catalog: pd.DataFrame, cost: float, rate: float, drr: Decimal,
+                    buyout_col, summary) -> PriceScenario | None:
+    historical_buyout = float(row.buyout_pct)
+    current_cost = float(cost) if pd.notna(cost) else None
+    tax_rate = float(rate) if pd.notna(rate) else None
+    tax_pct = round(tax_rate * 100, 2) if tax_rate is not None else None
+    default_buyout = max(0.01, round(historical_buyout, 2))
+    key = f"price_{row.cabinet_id}_{row.sku}_{f.date_from}_{f.date_to}"
+    buyout = buyout_col.number_input("Выкуп в сценарии, %", min_value=0.01, max_value=100.0,
+                                     value=default_buyout, step=1.0, format=PERCENT_FORMAT,
+                                     key=f"{key}_buyout_{historical_buyout}",
+                                     help="По умолчанию берётся фактический выкуп. При меньшем выкупе логистика на штуку растёт.")
+    costs_summary = st.empty()
+    with st.expander("Комиссия, себестоимость и налоги", expanded=current_cost is None or tax_rate is None):
+        if row.marketplace == "ozon" and f.date_from < date(2026, 12, 1) <= now_msk().date():
+            st.caption("С 1 декабря 2026 года Ozon считает комиссию по новым правилам. Ставка по начислениям "
+                       "относится к выбранному периоду.")
+        subject = catalog.at[row.sku, "category"] if row.sku in catalog.index else ""
+        rates = _commission_inputs(row, subject, key)
+        a, b = st.columns(2)
+        cost = a.number_input("Себестоимость, ₽/шт.", min_value=0.0, value=current_cost, step=1.0,
+                              format="%.2f", key=f"{key}_cost_{current_cost}",
+                              help="Подставляется действующая себестоимость из FINBOARD. Правка действует в сценарии.")
+        tax = b.number_input("Налоги и НДС, % выручки", min_value=0.0, value=tax_pct, step=0.1,
+                             format=PERCENT_FORMAT, key=f"{key}_tax_{tax_pct}",
+                             help="Берётся доля из отчёта. Если данных о налогах за период нет, укажите долю вручную.")
+    costs_summary.caption(f"В сценарии · комиссия {pct(rates[0])} · эквайринг {pct(rates[1])} · "
+                          f"себестоимость {rub(cost)} · налоги {pct(tax / 100 if tax is not None else None)}")
+    if cost is None or tax is None:
+        missing = " и ".join(label for label, value in (("себестоимость", cost), ("долю налогов", tax))
+                               if value is None)
+        summary.info(f"Чтобы увидеть цены, введите {missing} в настройках сценария.")
+        return None
+    if buyout == default_buyout:
+        buyout = historical_buyout
+    if tax_rate is not None and tax == tax_pct:
+        tax = tax_rate * 100
+    return _scenario(row, rates, cost, Decimal(str(tax)) / 100, drr, buyout)
 
 
 def render() -> None:
     st.subheader("Калькулятор цены")
     st.caption("Подберите цену продавца под целевую маржу и плановый ДРР. Расчёт на один выкуп до постоянных расходов.")
+    search_slot = st.container()
     f = period_filters("price", single_cabinet=True)
     if f is None:
         st.info("Добавьте кабинет, чтобы рассчитать цену.")
         return
     res = result_for(f)
-    if res.facts.empty:
-        st.info("За этот период нет начислений. Выберите другой период или обновите данные.")
-        return
-    quality_block(f, res, key="price_quality", compact=True, scopes=("data",))
-
+    issues = quality_block(f, res, key="price_quality", compact=True, scopes=("data", "ads"))
     cabinet_id = f.cabinet_ids[0]
+    cabinet = f.cabinets.set_index("id").loc[cabinet_id]
     _, products = product_table(f, res)
     history = products[products["sku"] != NO_SKU].sort_values("revenue", ascending=False).set_index("sku", drop=False)
     catalog = res.products.loc[res.products["cabinet_id"] == cabinet_id].set_index("sku")
-    choices = pd.concat([history.loc[(history["sold"] > 0) | (history["ordered_qty"] > 0), ["article", "name"]],
-                         catalog[["article", "name"]]]).fillna("")
+    choices = pd.concat([history[["article", "name"]], catalog[["article", "name"]]]).fillna("")
     choices = choices[~choices.index.duplicated()]
     if choices.empty:
         st.info("В кабинете пока нет товаров для расчёта.")
         return
-    labels = {sku: f"{item.article or sku} · {item.name or 'Без названия'} · SKU {sku}"
-              for sku, item in choices.iterrows()}
-    sku = st.selectbox("Товар", list(labels), format_func=labels.__getitem__, index=None,
-                       placeholder="Найдите товар по артикулу или названию", key=f"price_product_{cabinet_id}")
-    if sku is None:
-        return
-    if sku not in history.index or history.at[sku, "net_qty"] <= 0 or history.at[sku, "revenue"] <= 0:
-        st.info("Для расчёта нужен период с положительной выручкой и выкупами за вычетом возвратов.")
-        return
-    row = history.loc[sku]
-    historical_buyout = float(row.buyout_pct)
-    if not 0 < historical_buyout <= 100:
-        st.info("Для расчёта логистики нужен положительный процент выкупа. Выберите период с завершёнными заказами.")
-        return
+    labels = {sku: _product_label(sku, article, name) for sku, article, name in choices.itertuples()}
+    with search_slot.container(border=True, key="price-search"):
+        picker, export = st.columns([3, 1.4], vertical_alignment="bottom")
+        sku = picker.selectbox(":material/search: Поиск по артикулу", list(labels), format_func=labels.__getitem__,
+                               index=None, placeholder="Введите артикул, название или SKU",
+                               key=f"price_product_{cabinet_id}")
+        export_slot = export.container()
 
-    unit_logistics = max(0.0, -row.logistics / row.net_qty)
-    other_per_buyout = max(0.0, -(row.storage + row.penalties + row.services + row.other
-                                 + row.other_common) / row.net_qty)
-    current_cost = _current_cost(f, row)
-    entity_id = f.cabinets.set_index("id").at[cabinet_id, "entity_id"]
-    tax_rate = _historical_tax_rate(res, entity_id, row)
-    tax_pct = round(tax_rate * 100, 4) if tax_rate is not None else None
-    default_buyout = max(0.01, round(historical_buyout, 4))
-    key = f"price_{cabinet_id}_{sku}_{f.date_from}_{f.date_to}"
-    st.caption(f"Выкуплено за период {num(row.net_qty)} шт. за вычетом возвратов · "
-               f"логистика {rub(unit_logistics)} на выкуп · "
-               f"выкуп {pct(historical_buyout / 100)}.")
-    if row.unknown_qty > 0:
-        st.caption("Выкуп оценён по доле заказов без отмен. У части заказов отсутствует статус.")
-    if row.marketplace == "ozon" and f.date_from < date(2026, 12, 1) <= now_msk().date():
-        st.caption("С 1 декабря 2026 года Ozon считает комиссию по новым правилам. Фактическая ставка здесь "
-                   "относится к выбранному периоду.")
+    costs = _current_costs(f, choices)
+    taxes = _historical_tax_rates(res, cabinet_id, cabinet.entity_id, history)
+    row = history.loc[sku] if sku in history.index else None
+    unavailable = _unavailable(row) if sku is not None else ""
+    if unavailable:
+        st.info(f"{unavailable}. Выберите другой период или товар.")
+    if row is not None and not unavailable:
+        st.caption(f"Факт за период · выкуплено {num(row.net_qty)} шт. за вычетом возвратов · "
+                   f"выкуп {pct(row.buyout_pct / 100)} · ДРР {pct(row.drr_rev / 100)} · "
+                   f"логистика {rub(max(0.0, -row.logistics / row.net_qty))} на выкуп")
+        if row.unknown_qty > 0:
+            st.caption("Выкуп оценён по доле заказов без отмен. У части заказов отсутствует статус.")
+    summary = st.container()
+    scenario = None
     with card():
-        subject = catalog.at[sku, "category"] if sku in catalog.index else ""
-        commission_rate, acquiring_rate = _commission_inputs(row, subject, key)
-        a, b, c = st.columns(3)
-        margin = a.number_input("Целевая маржа, %", 0.0, 100.0, 15.0, step=1.0, key="price_target_margin")
-        drr = b.number_input("Плановый ДРР, % выручки", 0.0, 100.0, 10.0, step=1.0, key="price_target_drr")
-        buyout = c.number_input("Выкуп в сценарии, %", min_value=0.01, max_value=100.0,
-                               value=default_buyout, step=1.0, format="%.4f",
-                               key=f"{key}_buyout_{historical_buyout}")
-        a, b = st.columns(2)
-        cost = a.number_input("Себестоимость, ₽/шт.", min_value=0.0, value=current_cost, step=1.0,
-                              format="%.2f", key=f"{key}_cost_{current_cost}",
-                              help="Подставляется действующая себестоимость из FINBOARD. Правка применяется к сценарию.")
-        tax = b.number_input("Налоги и НДС, % выручки", min_value=0.0, value=tax_pct, step=0.1, format="%.4f",
-                             key=f"{key}_tax_{tax_pct}",
-                             help="Средняя доля налогов в выручке товара за выбранный период. Можно задать свою.")
-        if cost is None or tax is None:
-            missing = " и ".join(label for label, value in (("себестоимость", cost), ("долю налогов", tax))
-                                 if value is None)
-            st.info(f"Чтобы рассчитать цену, введите {missing}.")
-            return
+        st.markdown("**Сценарий цены**")
+        has_row = row is not None and not unavailable
+        cols = st.columns(3 if has_row else 2)
+        margin_pct = cols[0].number_input("Целевая маржа, %", 0.0, 100.0, 15.0, step=1.0,
+                                           format=PERCENT_FORMAT, key="price_target_margin")
+        drr_pct = cols[1].number_input("Плановый ДРР, % выручки", 0.0, 100.0, 10.0, step=1.0,
+                                        format=PERCENT_FORMAT, key="price_target_drr",
+                                        help="Доля рекламных расходов в выручке для новой цены.")
+        target, drr = Decimal(str(margin_pct)) / 100, Decimal(str(drr_pct)) / 100
+        if has_row:
+            scenario = _product_inputs(f, row, catalog, costs[sku], taxes[sku], drr, cols[2], summary)
 
-    if buyout == default_buyout:
-        buyout = historical_buyout
-    scenario = PriceScenario(
-        commission_rate=commission_rate, acquiring_rate=acquiring_rate, tax_rate=Decimal(str(tax)) / 100,
-        drr=Decimal(str(drr)) / 100, unit_cost=Decimal(str(cost)), logistics_per_buyout=Decimal(str(unit_logistics)),
-        other_per_buyout=Decimal(str(other_per_buyout)), historical_buyout=Decimal(str(historical_buyout)) / 100,
-        buyout=Decimal(str(buyout)) / 100,
-    )
-    _show_prices(scenario, Decimal(str(row.revenue)) / Decimal(str(row.net_qty)), Decimal(str(margin)) / 100)
+    with export_slot.popover("Excel по всем товарам", icon=":material/download:", width="stretch"):
+        period = f"{f.date_from:%d.%m.%Y} – {f.date_to:%d.%m.%Y}"
+        settings = f"Целевая маржа {pct(target)} · плановый ДРР {pct(drr)}"
+        st.caption(f"{cabinet_label(cabinet)} · {period}")
+        st.caption(settings)
+        st.caption("Комиссия и выкуп по данным каждого товара за период, себестоимость на сегодня.")
+        fallback_pct = st.number_input("Налоги и НДС при отсутствии данных, %", min_value=0.0, value=None, step=0.1,
+                                       format=PERCENT_FORMAT, key=f"price_export_tax_{cabinet_id}",
+                                       help="Ставка для товаров, по которым нет данных о налогах за период.")
+        fallback_tax = Decimal(str(fallback_pct)) / 100 if fallback_pct is not None else None
+        header = [f"Юнит-экономика на один выкуп · {cabinet_label(cabinet)} · {period}", settings,
+                  "Комиссия по начислениям · фактический выкуп · действующая себестоимость",
+                  f"Налоги при отсутствии данных {pct(fallback_tax)}", status_line(issues)]
+        st.download_button("Скачать юнитку всех товаров",
+                           lambda: _excel_unit_report(choices, history, costs, taxes, target, drr, fallback_tax, header),
+                           file_name=f"юнит-экономика_{f.date_from:%Y%m%d}_{f.date_to:%Y%m%d}.xlsx", mime=MIME,
+                           type="primary", on_click="ignore")
+
+    if scenario is None:
+        return
+    _show_prices(summary, scenario, Decimal(str(row.revenue)) / Decimal(str(row.net_qty)), target)
     with st.expander("Как считаем цену"):
         st.markdown(
             "- Комиссия, эквайринг, налоги и реклама считаются как доли цены продавца. Комиссия зависит от "
