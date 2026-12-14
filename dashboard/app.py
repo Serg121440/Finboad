@@ -16,7 +16,8 @@ from core import config
 from dashboard.common import logout, remember_login, require_access
 from dashboard.theme import inject_css, theme_toggle_sidebar
 from dashboard.views import (
-    access as access_view, admin, ads, cabinets, cogs, fixed, pnl_months, products, summary, team, tools, uploads,
+    access as access_view, admin, ads, cabinets, cohorts, cogs, fixed, pnl_months, products, summary, team, tools,
+    uploads,
 )
 
 STATIC = Path(__file__).parent / "static"
@@ -94,15 +95,18 @@ if acc.project_active:
         _page(products.render, title="Товары", icon=":material/inventory_2:", url_path="products"),
         _page(ads.render, title="Реклама", icon=":material/campaign:", url_path="ads"),
     ]
+    pages["Доп. инструменты"] = [
+        _page(cohorts.render, title="Выручка по неделям заказа", icon=":material/calendar_month:", url_path="cohorts"),
+    ]
 if acc.can_manage_settings:
     pages.setdefault("Данные", []).extend([
         _page(cogs.render, title="Себестоимость", icon=":material/sell:", url_path="cogs"),
         _page(fixed.render, title="Постоянные расходы", icon=":material/receipt_long:", url_path="fixed"),
         _page(cabinets.render, title="Кабинеты и налоги", icon=":material/storefront:", url_path="cabinets"),
     ])
-    pages["Доп. инструменты"] = [
+    pages.setdefault("Доп. инструменты", []).insert(0,
         _page(tools.render, title="Инструменты", icon=":material/construction:", url_path="tools"),
-    ]
+    )
 if acc.can_upload:
     pages.setdefault("Данные", []).append(
         _page(uploads.render, title="Загрузка отчётов", icon=":material/upload_file:", url_path="uploads"))

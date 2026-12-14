@@ -4,7 +4,8 @@ import pandas as pd
 import streamlit as st
 
 from dashboard.common import (
-    MP_NAMES, Filters, daily_results_for, data_version, num, pct, result_for, rub, period_filters, summarize,
+    MP_NAMES, Filters, cabinet_label, daily_results_for, data_version, num, pct, result_for, rub, period_filters,
+    show_period, summarize,
 )
 from dashboard.quality import attention_issues, quality_block, status_line
 from dashboard.nav import can_go, go
@@ -238,6 +239,16 @@ def render():
     summary_hero.render(f, res, total, final, issues + watch, limit,
                         daily_results_for(f.date_from, f.date_to, ids, data_version()),
                         daily_results_for(p0, p1, ids, data_version()), p0, p1, label, hide_cogs=bool(_hidden()))
+    ozon_ids = [i for i in f.cabinet_ids if cab_mp.get(i) == "ozon"]
+    if ozon_ids and can_go("cohorts"):
+        a, b = st.columns([3, 2], vertical_alignment="center")
+        a.caption("В финрезультат уже входят начисленные расходы. Ожидаемые начисления по заказам Ozon "
+                  "можно посмотреть по неделям заказа.")
+        if b.button("Выручка по неделям заказа", icon=":material/calendar_month:", width="stretch"):
+            cabinet = f.cabinets.loc[f.cabinets["id"] == ozon_ids[0]].iloc[0]
+            show_period(f.date_from, f.date_to, key="cohort")
+            st.session_state.pop("cohort_cab", None)
+            go("cohorts", keep_cohort_cab=cabinet_label(cabinet))
     st.subheader("Отчёт")
 
     if "_common" in fixed_by_mp and len(cols) > 1:
