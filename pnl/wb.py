@@ -171,4 +171,7 @@ def products_from_rows(rows: list[dict]) -> dict[str, dict]:
 def read_report(path_or_buffer) -> list[dict]:
     import pandas as pd
     df = pd.read_excel(path_or_buffer)
+    required = ("rr_date", "oper", "qty", "price_with_disc", "for_pay")
+    if any(not set(FIELDS[field]).intersection(df.columns) for field in required):
+        raise ValueError("В файле нет обязательных колонок детализированного отчёта WB.")
     return df.to_dict("records")

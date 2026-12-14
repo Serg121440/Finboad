@@ -1,6 +1,7 @@
 """Себестоимость: цена за штуку по артикулу с датой начала действия."""
 
 import io
+import logging
 from datetime import date, timedelta
 
 import pandas as pd
@@ -18,6 +19,7 @@ from pnl.wb import normalize_article
 from sources.ozon_api import SellerClient
 
 ALL = "Все кабинеты"
+log = logging.getLogger(__name__)
 
 
 def _load() -> pd.DataFrame:
@@ -369,15 +371,23 @@ def render():
         up = st.file_uploader("Файл", type=["xlsx", "csv"], key="cogs_file")
         cab = st.selectbox("Для кабинета", list(labels), key="cogs_file_cab")
         if up is not None and st.button("Загрузить файл"):
-            raw = pd.read_csv(up, sep=None, engine="python") if up.name.endswith(".csv") else read_cost_xlsx(up)
             try:
-                add = parse_cost_file(raw, cab)
-            except ValueError as e:
-                st.error(str(e))
+                raw = pd.read_csv(up, sep=None, engine="python") if up.name.lower().endswith(".csv") else read_cost_xlsx(up)
+            except Exception:
+                log.exception("Could not read uploaded cost file")
+                st.error("Файл себестоимости повреждён или имеет другой формат. Загрузите таблицу XLSX или CSV.")
             else:
-                n = _save(pd.concat([view, add]), labels)
-                st.session_state["cogs_msg"] = f"Из файла взято строк: {len(add)}. Всего в таблице: {n}"
-                st.rerun()
+                try:
+                    add = parse_cost_file(raw, cab)
+                except ValueError as e:
+                    st.error(str(e))
+                else:
+                    if add.empty:
+                        st.error("В файле нет строк с артикулом и себестоимостью.")
+                    else:
+                        n = _save(pd.concat([view, add]), labels)
+                        st.session_state["cogs_msg"] = f"Из файла взято строк: {len(add)}. Всего в таблице: {n}"
+                        st.rerun()
     current = _current_costs(df)
     prods = _products()
     cat = _catalog(prods, current)
