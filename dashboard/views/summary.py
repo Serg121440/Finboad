@@ -13,9 +13,9 @@ from pnl.categories import CATEGORIES
 from pnl.engine import DETAIL_LINES
 
 ROWS = [
-    ("ordered_sum", "Заказы, ₽", "rub"),
+    ("ordered_sum", "Заказы по цене продавца, ₽", "rub"),
     ("ordered_qty", "Заказы, шт", "num"),
-    ("revenue", "Выручка (цена продавца, за вычетом возвратов)", "rub"),
+    ("revenue", "Выручка за вычетом возвратов", "rub"),
     ("sold", "Продано, шт", "num"),
     ("returned", "Возвраты, шт", "num"),
     ("commission", "Комиссия МП с эквайрингом", "rub"),

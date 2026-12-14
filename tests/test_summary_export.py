@@ -27,7 +27,7 @@ def test_costs_show_share_of_column_revenue():
     assert com["shares"] == [0.524, None]          # no revenue — no share
     assert [k["shares"][0] for k in com["children"]] == [0.5, 0.024]
     assert rows["Прибыль до постоянных расходов"]["shares"][0] == 0.05
-    assert rows["Заказы, ₽"]["shares"] == [None, None]
+    assert rows["Заказы по цене продавца, ₽"]["shares"] == [None, None]
     assert "Себестоимость" not in {r["label"] for r in table_rows(_cols(), [[1], [2]], DETAILS, {"cogs"})}
 
 

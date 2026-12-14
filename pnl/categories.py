@@ -5,8 +5,8 @@ Ledger amounts are signed as in the marketplace report: income > 0, expense < 0.
 
 # category -> (P&L line key, human label)
 CATEGORIES = {
-    "sale":             ("revenue",     "Продажи по цене продавца"),
-    "return":           ("revenue",     "Возвраты по цене продавца"),
+    "sale":             ("revenue",     "Продажи"),
+    "return":           ("revenue",     "Возвраты"),
     "commission":       ("commission",  "Вознаграждение маркетплейса"),
     "acquiring":        ("commission",  "Эквайринг"),
     "stars":            ("commission",  "Звёздные товары"),
@@ -19,6 +19,7 @@ CATEGORIES = {
     "ads_mp":           ("ads",         "Реклама (в отчёте маркетплейса)"),
     "subscriptions":    ("services",    "Подписки и платные сервисы"),
     "compensation":     ("other",       "Компенсации"),
+    "service_discount": ("other",       "Пересчёт стоимости услуг"),
     "loyalty":          ("other",       "Программы лояльности"),
     "other":            ("other",       "Прочие начисления"),
     # WB ad payments deducted from the payout duplicate the ad cabinet numbers,
@@ -28,7 +29,7 @@ CATEGORIES = {
 
 # P&L lines in display order. Revenue is positive, the rest are expenses (negative).
 PNL_LINES = [
-    ("revenue",    "Выручка (цена продавца)"),
+    ("revenue",    "Выручка за вычетом возвратов"),
     ("commission", "Комиссия маркетплейса (с эквайрингом)"),
     ("logistics",  "Логистика"),
     ("storage",    "Хранение и склад"),
@@ -185,6 +186,7 @@ OZON_TYPES = {
     "B2CInsuranceCompensation": "compensation",
     "ClaimCommission": "compensation",
     "VolumeObligationReward": "compensation",
+    "ServiceDiscountCorrection": "service_discount",
 
     "RfbsClientDeliveryCharge": "other",
     "RfbsBuyerDelivery": "other",
@@ -199,11 +201,15 @@ OZON_TYPES = {
 # for report types whose names differ from the API dictionary descriptions.
 OZON_REPORT_TYPES = {
     "Выручка": "sale",
+    "Сумма реализации": "sale",
     "Баллы за скидки": "sale",
     "Программы партнёров": "sale",
     "Возврат выручки": "return",
+    "Возврат суммы реализации": "return",
     "Вознаграждение за продажу": "commission",
     "Возврат вознаграждения": "commission",
+    "Пересчёт стоимости услуг": "service_discount",
+    "Пересчет стоимости услуг": "service_discount",
     "Продвижение с оплатой за заказ": "ads_mp",
     "Подписка Premium Plus": "subscriptions",
     "Логистика - отмена начисления": "logistics",
