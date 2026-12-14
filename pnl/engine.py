@@ -21,7 +21,7 @@ MONEY_LINES = ["revenue", "commission", "logistics", "storage", "penalties", "se
                "other", "ads", "cogs", "vat", "tax"]
 
 LINE_TITLES = {
-    "revenue": "Выручка (цена продавца)",
+    "revenue": "Выручка за вычетом возвратов",
     "commission": "Комиссия МП с эквайрингом",
     "logistics": "Логистика",
     "storage": "Хранение и склад",

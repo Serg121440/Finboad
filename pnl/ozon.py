@@ -4,8 +4,9 @@ Two inputs give the same result (checked to the kopeck on 13.09–13.10.2026):
 - Seller API `/v1/finance/accrual/by-day` (JSON);
 - «Отчёт по начислениям» xlsx from the seller cabinet.
 
-Seller price of a sale = Выручка + Баллы за скидки + Программы партнёров,
-which in the API is `posting.products[].commission.sale_amount`.
+The API puts sale proceeds (including applicable loyalty contributions) in
+`posting.products[].commission.sale_amount`. Under the December 2026 scheme
+it reports the service fee recalculation separately in `commission.bonus`.
 """
 
 import json
@@ -70,6 +71,11 @@ def accruals_to_ledger(accruals: list[dict], types: dict) -> list[dict]:
                 else:
                     add("return", amount, sku, -qty, "Возврат")
                 add("commission", _money(c.get("commission")), sku, 0, "Вознаграждение Ozon")
+                # With the old commission fields, bonus was discount points already
+                # included in sale_amount. The new payload uses it for the separate
+                # service fee recalculation even for postings near the transition.
+                if c.get("sale_commission") is None:
+                    add("service_discount", _money(c.get("bonus")), sku, 0, "Пересчёт стоимости услуг")
             for s in (p.get("delivery") or {}).get("services") or []:
                 cat, raw = _category(s["type_id"], types)
                 add(cat, _money(s.get("accrued")), sku, 0, raw)
@@ -139,9 +145,9 @@ def report_to_ledger(df, types: dict | None = None) -> list[dict]:
         # A negative sale line is a reversal: count it as a return, like the API does.
         if cat == "sale" and amount < 0:
             cat = "return"
-        if type_ == "Выручка":
+        if type_ in ("Выручка", "Сумма реализации"):
             qty = int(rec[c["qty"]] or 0) * (1 if amount >= 0 else -1)
-        elif type_ == "Возврат выручки":
+        elif type_ in ("Возврат выручки", "Возврат суммы реализации"):
             qty = -int(rec[c["qty"]] or 0)
         d = rec[c["date"]]
         d = d.date() if isinstance(d, datetime) else date.fromisoformat(str(d)[:10])
