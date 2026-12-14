@@ -41,10 +41,11 @@ def load(date_from: date, date_to: date, cabinet_ids: list[int] | None = None) -
     tax_ids = list(set(ids) | set(cabs[cabs["entity_id"].isin(ent_ids)]["id"]))
 
     led = _frame(select(LedgerEntry.cabinet_id, LedgerEntry.date, LedgerEntry.sku, LedgerEntry.category,
-                        LedgerEntry.amount, LedgerEntry.qty, LedgerEntry.posting, LedgerEntry.raw_type)
+                        LedgerEntry.amount, LedgerEntry.qty, LedgerEntry.posting, LedgerEntry.raw_type,
+                        LedgerEntry.source)
                  .where(LedgerEntry.cabinet_id.in_(tax_ids), LedgerEntry.date >= start,
                         LedgerEntry.date <= date_to),
-                 ["cabinet_id", "date", "sku", "category", "amount", "qty", "posting", "raw_type"])
+                 ["cabinet_id", "date", "sku", "category", "amount", "qty", "posting", "raw_type", "source"])
     ads = _frame(select(AdSpend.cabinet_id, AdSpend.date, AdSpend.sku, AdSpend.amount, AdSpend.kind,
                         AdSpend.campaign_id, AdSpend.views, AdSpend.clicks)
                  .where(AdSpend.cabinet_id.in_(tax_ids), AdSpend.date >= start, AdSpend.date <= date_to),

@@ -293,10 +293,13 @@ def show_period(d0: date, d1: date, key: str = "flt"):
         st.session_state.pop(k, None)
 
 
-def period_filters(key: str = "flt", *, single_cabinet: bool = False) -> Filters | None:
+def period_filters(key: str = "flt", *, single_cabinet: bool = False, marketplace: str | None = None,
+                   refresh_to: date | None = None) -> Filters | None:
     """Period and cabinets on top of a report, shared by all report pages; the owner also sees
     which days are loaded and can load the period from the marketplace APIs."""
     cabs = cabinets_df()
+    if marketplace is not None:
+        cabs = cabs[cabs["marketplace"] == marketplace]
     if cabs.empty:
         return None
     labels = {cabinet_label(r): r["id"] for _, r in cabs.iterrows()}
@@ -329,8 +332,8 @@ def period_filters(key: str = "flt", *, single_cabinet: bool = False) -> Filters
             _remembered(cab_key, list(labels), lambda v: all(x in labels for x in v))
             sel = c3.multiselect("Кабинеты", list(labels), key=cab_key, on_change=_keep, args=(cab_key,))
             ids = [labels[x] for x in sel] or list(labels.values())
-        if can_sync:
-            _load_block(c4, d0, d1, ids, {v: k for k, v in labels.items()})
+        if can_sync and (refresh_to is None or d0 <= refresh_to):
+            _load_block(c4, d0, refresh_to or d1, ids, {v: k for k, v in labels.items()})
     return Filters(d0, d1, ids, cabs)
 
 
