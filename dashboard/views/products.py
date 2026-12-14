@@ -228,6 +228,15 @@ SHORT = {"Комиссия с эквайрингом, % выручки": "Ком
          "Заказано, ₽": "Заказы, ₽", "Эквайринг, ₽": "Эквайр., ₽", "Хранение и прочее, ₽": "Хранение, ₽",
          "Реклама по товару, ₽": "Рекл. товар, ₽", "Реклама «все товары», ₽": "Рекл. общая, ₽",
          "Общие расходы МП, ₽": "Общие МП, ₽", "Себестоимость, ₽": "Себест., ₽"}
+STORAGE_HELP = (
+    "Хранение и прочее включает привязанные к товару начисления за хранение, услуги склада и поставок "
+    "(например, кросс-докинг и обработку), штрафы, подписки и прочие операции, в том числе пересчёт "
+    "стоимости услуг Ozon. Начисления без привязки к товару отражены в «Общих расходах МП»."
+)
+COLUMN_HELP = {
+    "Хранение и прочее, ₽": STORAGE_HELP,
+    "Хранение и прочее, % выручки": f"Доля этих начислений в выручке товара. {STORAGE_HELP}",
+}
 UNIT_SHORT = {"Цена": "Цена", "Комиссия": "Комис.", "Эквайринг": "Эквайр.", "Логистика": "Логист.",
               "Реклама": "Рекл.", "Себестоимость": "Себест.", "Прибыль": "Прибыль"}
 
@@ -468,8 +477,10 @@ def _all_products(f, g: pd.DataFrame, issues, limit: float):
     event = st.dataframe(styled, use_container_width=True, hide_index=True, key=sel_key,
                          height=min(560, 35 * (len(shown) + 1) + 3),
                          on_select="rerun", selection_mode="multi-row", column_config={
-                             **{c: (st.column_config.TextColumn(short_label(c, per), help=c, alignment="right")
-                                    if c in blank else st.column_config.Column(short_label(c, per), help=c))
+                             **{c: (st.column_config.TextColumn(short_label(c, per),
+                                                               help=COLUMN_HELP.get(c, c), alignment="right")
+                                    if c in blank else st.column_config.Column(short_label(c, per),
+                                                                               help=COLUMN_HELP.get(c, c)))
                                 for c in shown.columns[len(head):]},
                              "Артикул": st.column_config.TextColumn(pinned=True),
                              "Кабинет": st.column_config.TextColumn(pinned=True, width=170,
