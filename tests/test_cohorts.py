@@ -85,6 +85,45 @@ def test_partial_forecast_does_not_show_a_weekly_total_or_drr():
     assert week["unestimated_qty"] == 1
     assert pd.isna(week["projected_revenue"])
     assert pd.isna(week["drr"])
+    assert pd.isna(week["forecast_result"])
+
+
+def test_profit_estimate_subtracts_only_unbooked_costs():
+    d0, d1 = date(2026, 12, 7), date(2026, 12, 13)
+    sample_orders = [(date(2026, 12, 1), f"history{i}", "A", 1, "delivered") for i in range(3)]
+    sample_ledger = [
+        (date(2026, 12, 5), f"history{i}", "A", category, qty, amount)
+        for i in range(3)
+        for category, qty, amount in (
+            ("sale", 1, 200), ("commission", 0, -50), ("acquiring", 0, -5),
+            ("logistics", 0, -20), ("service_discount", 0, 10),
+        )
+    ]
+    d = _data(sample_orders + [(date(2026, 12, 10), "pending", "A", 2, "delivered")], sample_ledger + [
+        (date(2026, 12, 10), "pending", "A", "acquiring", 0, -10),
+        (date(2026, 12, 11), "pending", "A", "logistics", 0, -25),
+        (date(2026, 12, 12), "pending", "A", "service_discount", 0, 10),
+    ])
+    before = weekly_cohorts(d, 1, d0, d1, d1, forecast_available=True).iloc[0]
+    assert before["result"] == -25
+    assert before["profit_forecast_revenue"] == 400
+    assert before["forecast_services"] == -105
+    assert before["forecast_cogs"] == -120
+    assert before["forecast_result"] == 150
+    assert before["profit_unestimated_qty"] == 0
+
+    next_day = date(2026, 12, 14)
+    new_accruals = pd.DataFrame([
+        (next_day, "pending", "A", "sale", 2, 400, 1),
+        (next_day, "pending", "A", "commission", 0, -100, 1),
+        (next_day, "pending", "A", "logistics", 0, -15, 1),
+        (next_day, "pending", "A", "service_discount", 0, 10, 1),
+    ], columns=d.ledger.columns)
+    d.ledger = pd.concat([d.ledger, new_accruals], ignore_index=True)
+    after = weekly_cohorts(d, 1, d0, d1, next_day, forecast_available=True).iloc[0]
+    assert after["forecast_expenses"] == 0
+    assert after["profit_forecast_revenue"] == 0
+    assert after["result"] == after["forecast_result"] == before["forecast_result"]
 
 
 def test_forecast_suppressed_when_finance_incomplete_and_missing_cost_suppresses_result():
