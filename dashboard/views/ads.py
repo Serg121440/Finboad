@@ -6,8 +6,8 @@ import pandas as pd
 import streamlit as st
 
 from dashboard.common import (
-    MP_NAMES, Filters, ads_daily_for, data_version, pct, project_bound, result_for, rub, period_filters, summarize,
-    with_names,
+    MP_NAMES, Filters, ads_daily_for, data_version, pct, plural, project_bound, result_for, rub, period_filters,
+    summarize, with_names,
 )
 from dashboard import selection
 from dashboard.quality import quality_block, status_line
@@ -16,7 +16,7 @@ from dashboard.views.products import cabinet_tag, drr_limit
 from dashboard.views.products_overview import previous_period
 from dashboard.views.report_charts import (
     DRR_NAMES, MIN_VIEWS, _pct, ads_daily_chart, ads_donut, ads_kpis, ads_product_map, ctr_heatmap, ctr_vs_drr,
-    drr_heatmap, traffic_html,
+    drr_heatmap, product_average_ctr, traffic_html,
 )
 from dashboard.xlsx import MIME, to_xlsx
 from pnl.engine import NO_SKU
@@ -56,20 +56,17 @@ def product_rows(named: pd.DataFrame, daily: pd.DataFrame) -> pd.DataFrame:
 
 def picks(g: pd.DataFrame, limit: float) -> dict[str, pd.Series]:
     """Masks of the table selections."""
-    views, clicks = g["views"].sum(), g["clicks"].sum()
-    avg = clicks / views * 100 if views > 0 else np.nan
+    avg = product_average_ctr(g)
     return {
         "Все товары": pd.Series(True, index=g.index),
         "Выше цели": g["drr_orders"] > limit,
         "Расход без заказов": (g["ordered_sum"] <= 0) & (g["spend"] > 0),
-        "Плохой CTR и дорого": (g["ctr"] < avg) & (g["drr_orders"] > limit) if pd.notna(avg)
-        else pd.Series(False, index=g.index),
+        "Плохой CTR и дорого": (g["ctr"] < avg) & (g["drr_orders"] > limit),
     }
 
 
-def signals(g: pd.DataFrame, limit: float, issues: list) -> list[dict]:
+def signals(g: pd.DataFrame, limit: float, issues: list, masks: dict[str, pd.Series]) -> list[dict]:
     """What the right column shows: each selection that is not empty, with its money, and open data gaps."""
-    m = picks(g, limit)
     out = []
     texts = {
         "Выше цели": f"{DRR_NAMES['drr_orders']} выше {_pct(limit, 0)} %",
@@ -77,19 +74,15 @@ def signals(g: pd.DataFrame, limit: float, issues: list) -> list[dict]:
         "Плохой CTR и дорого": f"CTR ниже среднего и {DRR_NAMES['drr_orders']} выше {_pct(limit, 0)} %",
     }
     for key, text in texts.items():
-        n = int(m[key].sum())
+        n = int(masks[key].sum())
         if n:
-            out.append({"pick": key, "title": f"{key}: {n} {_word(n)}",
-                        "text": f"{text} · расход {rub(g.loc[m[key], 'spend'].sum())}"})
+            word = plural(n, "товар", "товара", "товаров")
+            out.append({"pick": key, "title": f"{key}: {n} {word}",
+                        "text": f"{text} · расход {rub(g.loc[masks[key], 'spend'].sum())}"})
     for i in issues:
         if i.blocking:
             out.append({"pick": "", "title": i.text.split(" — ")[0], "text": i.where and f"→ {i.where}"})
     return out
-
-
-def _word(n: int) -> str:
-    return "товар" if n % 10 == 1 and n % 100 != 11 else \
-        "товара" if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else "товаров"
 
 
 def _signals_block(items: list[dict]):
@@ -122,16 +115,15 @@ def _product_dialog(row: dict, daily: pd.DataFrame, limit: float):
 
 @st.fragment
 @project_bound
-def _table(g: pd.DataFrame, limit: float, daily: pd.DataFrame):
+def _table(g: pd.DataFrame, limit: float, daily: pd.DataFrame, masks: dict[str, pd.Series]):
     """A fragment: a click on a row or another selection reruns only the table, not the whole page."""
-    m = picks(g, limit)
-    counts = {k: int(v.sum()) for k, v in m.items()}
+    counts = {k: int(v.sum()) for k, v in masks.items()}
     options = [k for k in PICKS if k == "Все товары" or counts[k]]
     if st.session_state.get("ads_pick") not in options:
         st.session_state["ads_pick"] = "Все товары"
     pick = st.segmented_control("Выборка", options, key="ads_pick", label_visibility="collapsed",
                                 format_func=lambda k: f"{k} · {counts[k]}") or "Все товары"
-    v = g[m[pick]].reset_index(drop=True)
+    v = g[masks[pick]].reset_index(drop=True)
     out = _frame(v)
     # «localized»: the viewer's own digit grouping and decimal comma
     money = st.column_config.NumberColumn(format="localized")
@@ -201,13 +193,14 @@ def render():
     ads_kpis(res, prev, label, daily)
     st.html(traffic_html(res, daily, prev_daily, label))
     g = product_rows(named, daily)
+    masks = picks(g, limit)
     left, right = st.columns([2, 1])
     with card(left):
         ads_daily_chart(daily, f.cabinets, limit)
     with card(right):
-        _signals_block(signals(g, limit, issues))
+        _signals_block(signals(g, limit, issues, masks))
     st.markdown("#### Товары")
-    _table(g, limit, daily)
+    _table(g, limit, daily, masks)
     names = named[["cabinet_id", "sku", "name", "article", "marketplace"]]
     t_diag, t_cab = st.tabs(["Диагностика", "По кабинетам"])
     with t_diag:
@@ -218,7 +211,7 @@ def render():
                 ctr_heatmap(daily, names)
         a, b = st.columns([3, 2])
         with card(a):
-            if not ctr_vs_drr(daily, names, limit):
+            if not ctr_vs_drr(g, limit, masks):
                 ads_product_map(named, limit)
         with card(b):
             ads_donut(facts, f.cabinets)

@@ -11,7 +11,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
-from dashboard.common import MP_NAMES, rub
+from dashboard.common import MP_NAMES, plural, rub
 from dashboard.theme import (
     ACCENT, ADS_COLOR, DANGER, MP_COLORS, SUCCESS, WARN, apply_plotly_theme, card, kpi_card,
 )
@@ -138,8 +138,12 @@ def traffic_html(res, daily: pd.DataFrame, prev_daily: pd.DataFrame | None, labe
         cells.append(("CTR", f"{_pct(ctr * 100, 2)} %",
                       f"{'▲' if d > 0 else '▼'} {_pp(d)} {label}" if d else "клики ÷ показы"))
         d = cpc - pcpc if pd.notna(cpc) and pd.notna(pcpc) else None
-        cells.append(("Цена клика", f"{_pct(cpc, 1)} ₽" if pd.notna(cpc) else "—",
-                      f"{'▲' if d > 0 else '▼'} {_pct(abs(d), 1)} ₽ {label}" if d else "расход с кликами ÷ клики"))
+        basis = "Расход кампаний ÷ клики по их статистике"
+        if pd.notna(cpc):
+            basis = f"По статистике кампаний<br>{rub(daily['click_money'].sum())} ÷ {_int(daily['clicks'].sum())} кликов"
+        if d:
+            basis += f"<br>{'▲' if d > 0 else '▼'} {_pct(abs(d), 1)} ₽ {label}"
+        cells.append(("Цена клика (CPC)", f"{_pct(cpc, 1)} ₽" if pd.notna(cpc) else "—", basis))
         cells.append(("Показы", _int(daily["views"].sum()), f"клики {_int(daily['clicks'].sum())}"))
     common = t["common"] * t["ads"] if pd.notna(t["common"]) else 0.0
     cells.append(("Общая реклама", rub(common),
@@ -322,7 +326,7 @@ def drr_heatmap(daily: pd.DataFrame, names: pd.DataFrame, limit: float):
 
 CTR_BINS = [(1, "#1C1838", "< 1 %"), (2, "#33276E", "1–2"), (3, "#5134B8", "2–3"), (4, "#7C55F0", "3–4"),
             (float("inf"), "#B9A3FF", "> 4 %")]
-MIN_VIEWS = 50              # fewer impressions a day give a CTR that means nothing
+MIN_VIEWS = 50              # minimum impressions in the displayed period (a day on the heatmap)
 
 
 def ctr_heatmap(daily: pd.DataFrame, names: pd.DataFrame):
@@ -365,43 +369,46 @@ def ctr_heatmap(daily: pd.DataFrame, names: pd.DataFrame):
                [(c, lab) for _, c, lab in CTR_BINS], days, rows)
 
 
-def ctr_vs_drr(daily: pd.DataFrame, names: pd.DataFrame, limit: float) -> bool:
-    """Products by CTR and ДРР к заказам без отмен for the period; False when there are no impressions
-    to draw. Products with ad money and no orders have no ДРР: they are a selection of the table."""
-    d = daily[daily["sku"] != NO_SKU].groupby(["cabinet_id", "sku"])[["ads", "ordered_sum", "views", "clicks"]].sum()
-    d = d[(d["views"] >= MIN_VIEWS * 7) & (d["ads"] > 0)]
-    silent = int((d["ordered_sum"] <= 0).sum())
-    d = d[d["ordered_sum"] > 0]
+def product_average_ctr(g: pd.DataFrame) -> float:
+    views = g["views"].sum()
+    return g["clicks"].sum() / views * 100 if views > 0 else np.nan
+
+
+def ctr_vs_drr(g: pd.DataFrame, limit: float, masks: dict[str, pd.Series]) -> bool:
+    """Plot products with both ratios, using the same product selections as the cards and table."""
+    d = g[g["ctr"].notna() & g["drr_orders"].notna() & (g["spend"] > 0)]
     if len(d) < 3:
         return False
-    d["ctr"] = d["clicks"] / d["views"] * 100
-    d["drr"] = (d["ads"] / d["ordered_sum"] * 100).clip(upper=60)
-    avg = d["clicks"].sum() / d["views"].sum() * 100
-    bad = (d["ctr"] < avg) & (d["drr"] > limit)
+    avg = product_average_ctr(g)
+    bad = masks["Плохой CTR и дорого"]
     n = int(bad.sum())
-    word = "товар" if n % 10 == 1 and n % 100 != 11 else \
-        "товара" if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else "товаров"
-    st.markdown(f"**CTR и {DRR_NAMES['drr_orders']}: {n} {word} кликают хуже среднего и рекламируются дороже "
-                f"{_pct(limit, 0)} %**")
-    labels = [_label(names, c, s)[0][:60] for c, s in d.index]
-    size = np.sqrt(d["ads"]) / max(1, np.sqrt(d["ads"].max())) * 34 + 6
+    word = plural(n, "товар", "товара", "товаров")
+    st.markdown(f"**CTR и {DRR_NAMES['drr_orders']}** · «Плохой CTR и дорого» — {n} {word}")
+    labels = d["name"].where(d["name"] != "", d["sku"]).str.slice(0, 60)
+    sqrt_spend = np.sqrt(d["spend"])
+    size = sqrt_spend / max(1, sqrt_spend.max()) * 34 + 6
+    cap = max(60.0, limit + 1)
     fig = go.Figure(go.Scatter(
-        x=d["ctr"], y=d["drr"], mode="markers",
-        marker=dict(size=size, color=np.where(bad, DANGER, ACCENT), opacity=0.7, line=dict(width=0)),
-        customdata=np.stack([labels, d["ads"], d["views"]], axis=-1),
-        hovertemplate="%{customdata[0]}<br>CTR %{x:.2f} % · ДРР %{y:.1f} %<br>реклама %{customdata[1]:,.0f} ₽"
+        x=d["ctr"], y=d["drr_orders"].clip(upper=cap), mode="markers",
+        marker=dict(size=size, color=np.where(bad.loc[d.index], DANGER, ACCENT), opacity=0.7, line=dict(width=0)),
+        customdata=d.assign(label=labels)[["label", "spend", "views", "drr_orders"]].to_numpy(dtype=object),
+        hovertemplate="%{customdata[0]}<br>CTR %{x:.2f} % · ДРР %{customdata[3]:.1f} %<br>реклама %{customdata[1]:,.0f} ₽"
                       " · показы %{customdata[2]:,.0f}<extra></extra>"))
     xmax = max(float(d["ctr"].max()) * 1.1, avg * 2)
-    fig.add_shape(type="rect", x0=0, x1=avg, y0=limit, y1=62, fillcolor=DANGER, opacity=0.06, line_width=0)
+    fig.add_shape(type="rect", x0=0, x1=avg, y0=limit, y1=cap + 2, fillcolor=DANGER, opacity=0.06, line_width=0)
     fig.add_vline(x=avg, line_color="rgba(148,163,184,0.6)", line_dash="dot", line_width=1)
     fig.add_hline(y=limit, line_color=ADS_COLOR, line_dash="dash", line_width=1)
     fig.update_layout(height=340, separators=SEP, margin=dict(t=10, l=10, r=10, b=10),
                       xaxis=dict(title="CTR, %", range=[0, xmax], ticksuffix=" %"),
-                      yaxis=dict(title=f"{DRR_NAMES['drr_orders']}, %", range=[0, 62], ticksuffix=" %"))
+                      yaxis=dict(title=f"{DRR_NAMES['drr_orders']}, %", range=[0, cap + 2], ticksuffix=" %"))
     st.plotly_chart(apply_plotly_theme(fig), use_container_width=True, config=PLOT)
-    st.caption(f"Размер точки — расход. Пунктир по CTR — средний {_pct(avg)} %. Левый верхний угол — "
-               "не кликают и дорого. ДРР обрезан на 60 %."
-               + (f" Товаров с расходом и без заказов — {silent}: они в выборке «Расход без заказов»." if silent else ""))
+    st.caption(f"На графике товары с заказами и от {MIN_VIEWS} показов за период. Размер точки — расход. "
+               f"Красным отмечены товары с CTR ниже среднего ({_pct(avg, 2)} %) "
+               f"и ДРР выше {_pct(limit, 0)} %. ДРР на шкале до {_pct(cap, 0)} %, точное значение — при наведении.")
+    silent = int(masks["Расход без заказов"].sum())
+    if silent:
+        st.caption(f"«Расход без заказов» — {silent} {plural(silent, 'товар', 'товара', 'товаров')} в таблице "
+                   "товаров. Для этих товаров ДРР к заказам не рассчитывается.")
     return True
 
 

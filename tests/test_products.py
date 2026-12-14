@@ -282,6 +282,22 @@ def test_click_kpis_from_daily():
     assert pd.isna(_clicks(d.iloc[1:])[0])
 
 
+def test_cpc_shows_campaign_spend_and_clicks_even_with_a_period_comparison():
+    from types import SimpleNamespace
+    from dashboard.views.report_charts import traffic_html
+
+    res = SimpleNamespace(facts=pd.DataFrame({"sku": ["a", NO_SKU], "ads": [-966_008, -1_153_161],
+                                             "revenue": [3_000_000, 0]}), orders=pd.DataFrame())
+    daily = pd.DataFrame({"views": [3_000_000], "clicks": [69_913], "click_money": [965_000]})
+    prev = daily.assign(click_money=699_130)
+    html = traffic_html(res, daily, prev, "к прошлому периоду")
+
+    assert "Цена клика (CPC)" in html
+    assert "13,8 ₽" in html
+    assert "По статистике кампаний<br>965 000 ₽ ÷ 69\xa0913 кликов" in html
+    assert "▲ 3,8 ₽ к прошлому периоду" in html
+
+
 def test_cost_per_click_ignores_rows_without_statistics():
     from datetime import date as _d
     from pnl.engine import Data, ads_daily
@@ -482,13 +498,45 @@ def test_ads_product_rows_and_selections():
 
 def test_ads_signals_name_the_selection_and_its_money():
     from dashboard.quality import Issue
-    from dashboard.views.ads import product_rows, signals
+    from dashboard.views.ads import picks, product_rows, signals
     g = product_rows(_ads_named(), _ads_daily())
-    out = signals(g, 10.0, [Issue("Ozon · Перфетто: не загружено дней в периоде — 3", "кнопка «Обновить данные» выше"),
-                            Issue("Неполный месяц", blocking=False)])
+    issues = [Issue("Ozon · Перфетто: не загружено дней в периоде — 3", "кнопка «Обновить данные» выше"),
+              Issue("Неполный месяц", blocking=False)]
+    out = signals(g, 10.0, issues, picks(g, 10.0))
     assert [s["pick"] for s in out] == ["Выше цели", "Расход без заказов", "Плохой CTR и дорого", ""]
     assert out[0]["title"] == "Выше цели: 1 товар" and "300 ₽" in out[0]["text"]
     assert out[-1]["title"] == "Ozon · Перфетто: не загружено дней в периоде"
+
+
+def test_ads_chart_uses_the_same_counts_as_signals_and_table(monkeypatch):
+    from dashboard.views import report_charts
+    from dashboard.views.ads import picks, product_rows, signals
+
+    # One ordered product has 2% CTR, above the average of all products but below the average
+    # of the old scatter's high-impression products with orders. Six other products have no
+    # orders and fewer than 350 impressions.
+    daily = pd.DataFrame({
+        "cabinet_id": 1, "sku": [str(i) for i in range(38)], "ads": 100.0,
+        "views": [1000] * 21 + [100] + [1000] * 10 + [100] * 6,
+        "clicks": [10] * 19 + [20, 250, 5] + [0] * 16,
+        "ordered_sum": [500.0] * 20 + [1500.0] * 2 + [0.0] * 16,
+    })
+    named = daily[["cabinet_id", "sku"]].assign(name=daily["sku"], ads=-100.0, revenue=500.0)
+    g = product_rows(named, daily)
+    masks = picks(g, 10.0)
+    items = signals(g, 10.0, [], masks)
+    assert [item["title"] for item in items[1:]] == ["Расход без заказов: 16 товаров", "Плохой CTR и дорого: 19 товаров"]
+
+    headings, notes, charts = [], [], []
+    monkeypatch.setattr(report_charts.st, "markdown", headings.append)
+    monkeypatch.setattr(report_charts.st, "caption", notes.append)
+    monkeypatch.setattr(report_charts.st, "plotly_chart", lambda fig, **kwargs: charts.append(fig))
+    assert report_charts.ctr_vs_drr(g, 10.0, masks)
+    assert "«Плохой CTR и дорого» — 19 товаров" in headings[0]
+    assert "«Расход без заказов» — 16 товаров" in notes[-1]
+    points = charts[0].data[0]
+    assert len(points.x) == 22
+    assert list(points.marker.color).count(report_charts.DANGER) == 19
 
 
 def test_short_name_keeps_whole_words():
