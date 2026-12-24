@@ -4,6 +4,7 @@ import argparse
 import json
 import sys
 import time
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -68,7 +69,7 @@ def _fetch(page: Page, seller: str, first: date, last: date) -> dict[date, Decim
     return daily_amounts(response["graph"], first, last)
 
 
-def _read_graphs(profile: Path, first: date, last: date) -> dict:
+def _read_graphs(profile: Path, first: date, last: date, progress: Callable[[], None] | None = None) -> dict:
     with sync_playwright() as playwright:
         try:
             ctx = playwright.chromium.launch_persistent_context(profile, channel="chrome", headless=True,
@@ -87,6 +88,8 @@ def _read_graphs(profile: Path, first: date, last: date) -> dict:
                 end = min(first + timedelta(days=30), last)
                 for seller in STORES:
                     data[seller].update(_fetch(page, seller, first, end))
+                if progress:
+                    progress()
                 first = end + timedelta(days=1)
             return data
         finally:
@@ -107,8 +110,12 @@ def _run(client, args) -> None:
     if not job:
         return
     result = {"action": "result", "job": job["job"]}
+
+    def progress():
+        _post(client, args.url, token, {"action": "progress", "job": job["job"]})
+
     try:
-        data = _read_graphs(args.profile, date.fromisoformat(job["start"]), date.fromisoformat(job["end"]))
+        data = _read_graphs(args.profile, date.fromisoformat(job["start"]), date.fromisoformat(job["end"]), progress)
         result["amounts"] = {seller: {day.isoformat(): f"{amount:.2f}" for day, amount in days.items()}
                              for seller, days in data.items()}
     except WorkerError as error:

@@ -29,7 +29,7 @@ async def ozon_analytics(request: Request) -> JSONResponse:
         payload = json.loads(body)
     except (ValueError, UnicodeError):
         return JSONResponse({}, status_code=400)
-    if not isinstance(payload, dict) or payload.get("action") not in ("poll", "result"):
+    if not isinstance(payload, dict) or payload.get("action") not in ("poll", "progress", "result"):
         return JSONResponse({}, status_code=400)
     result, status = await run_in_threadpool(worker, auth[7:], payload)
     return JSONResponse(result, status_code=status, headers={"Cache-Control": "no-store"})

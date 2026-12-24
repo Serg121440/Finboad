@@ -127,6 +127,9 @@ def worker(token: str, payload: dict) -> tuple[dict, int]:
             return {"job": row.job_id, "start": row.date_from.isoformat(), "end": row.date_to.isoformat()}, 200
         if row.job_id != payload.get("job") or row.status != "running":
             return {}, 409
+        if payload["action"] == "progress":
+            row.updated_at = now
+            return {}, 200
         error = payload.get("error")
         if isinstance(error, str) and error in ERRORS:
             row.status, row.error, row.updated_at = "error", error, now

@@ -61,3 +61,19 @@ def test_missing_cabinet_result_cannot_write_partial_amounts(shops):
     assert ozon_order_totals(shops, day, day) == {}
     sync.connect()
     assert sync.worker(token, {"action": "poll"}) == ({}, 401)
+
+
+def test_worker_progress_prevents_expiry_of_an_active_job(shops, monkeypatch):
+    start = now_msk()
+    monkeypatch.setattr(sync, "now_msk", lambda: start)
+    token = sync.connect()
+    day = start.date() - timedelta(days=1)
+    sync.worker(token, {"action": "poll"})
+    sync.enqueue(day, day)
+    job, _ = sync.worker(token, {"action": "poll"})
+    monkeypatch.setattr(sync, "now_msk", lambda: start + timedelta(minutes=4))
+    assert sync.worker(token, {"action": "progress", "job": job["job"]}) == ({}, 200)
+    monkeypatch.setattr(sync, "now_msk", lambda: start + timedelta(minutes=8))
+    assert sync.connection().status == "running"
+    monkeypatch.setattr(sync, "now_msk", lambda: start + timedelta(minutes=9))
+    assert sync.connection().error == "expired"
