@@ -70,25 +70,31 @@ def replace_orders(cabinet_id: int, date_from: date, date_to: date, rows: list[d
     return _insert(OrderLine, cabinet_id, rows)
 
 
+def upsert_ozon_order_totals(s, cabinet_id: int, source: str, amounts: dict[date, Decimal]) -> None:
+    if not amounts:
+        return
+    model = OzonDailyOrderTotal
+    if s.get_bind().dialect.name == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert
+    else:
+        from sqlalchemy.dialects.sqlite import insert
+
+    statement = insert(model).values([
+        {"cabinet_id": cabinet_id, "date": day, "source": source, "amount": amount}
+        for day, amount in amounts.items()
+    ])
+    s.execute(statement.on_conflict_do_update(
+        index_elements=[model.cabinet_id, model.date, model.source],
+        set_={"amount": statement.excluded.amount},
+    ))
+
+
 def save_ozon_order_totals(cabinet_id: int, source: str, amounts: dict[date, Decimal], *,
                            period: tuple[date, date] | None = None) -> None:
     """Replace a report window or upsert selected analytics days in one transaction."""
     model = OzonDailyOrderTotal
     with session() as s:
-        if s.get_bind().dialect.name == "postgresql":
-            from sqlalchemy.dialects.postgresql import insert
-        else:
-            from sqlalchemy.dialects.sqlite import insert
-
-        if amounts:
-            statement = insert(model).values([
-                {"cabinet_id": cabinet_id, "date": day, "source": source, "amount": amount}
-                for day, amount in amounts.items()
-            ])
-            s.execute(statement.on_conflict_do_update(
-                index_elements=[model.cabinet_id, model.date, model.source],
-                set_={"amount": statement.excluded.amount},
-            ))
+        upsert_ozon_order_totals(s, cabinet_id, source, amounts)
         if period:
             s.execute(delete(model).where(
                 model.cabinet_id == cabinet_id, model.source == source,
