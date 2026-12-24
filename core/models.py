@@ -147,6 +147,20 @@ class OzonDailyOrderTotal(Base):
     amount = Column(Numeric(18, 2), nullable=False)
 
 
+class OzonAnalyticsSync(Base):
+    __tablename__ = "fb_ozon_analytics_sync"
+
+    id = Column(Integer, primary_key=True)
+    token_hash = Column(String(64), nullable=False)
+    last_seen_at = Column(DateTime)
+    job_id = Column(String(32))
+    date_from = Column(Date)
+    date_to = Column(Date)
+    status = Column(String(16), nullable=False, default="idle")
+    updated_at = Column(DateTime, nullable=False, default=now_msk)
+    error = Column(String(24))
+
+
 class AdSpend(Base):
     """Ad spend from the ad cabinet API, per campaign/day/SKU. sku None = общий расход
     (e.g. Ozon «Оплата за заказ — все товары»)."""

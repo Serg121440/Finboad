@@ -10,6 +10,7 @@ from dashboard.common import (
 from dashboard.quality import attention_issues, quality_block, status_line
 from dashboard.nav import can_go, go
 from dashboard.theme import tree_table
+from dashboard.views import ozon_analytics
 from pnl.categories import CATEGORIES
 from pnl.engine import DETAIL_LINES
 from sync.store import ozon_order_totals
@@ -203,6 +204,8 @@ def render():
     cab_mp = dict(zip(f.cabinets["id"], f.cabinets["marketplace"]))
     facts = facts.assign(mp=facts["cabinet_id"].map(cab_mp))
     orders = orders.assign(mp=orders["cabinet_id"].map(cab_mp)) if not orders.empty else orders
+    if "ozon" in cab_mp.values():
+        ozon_analytics.render(f.date_from, f.date_to)
     ozon_ids = [i for i in f.cabinet_ids if cab_mp.get(i) == "ozon"]
     buyer_totals = ozon_order_totals(ozon_ids, f.date_from, f.date_to) if ozon_ids else {}
     has_ozon_orders = bool(buyer_totals) or (not orders.empty and orders["mp"].eq("ozon").any())
@@ -251,12 +254,12 @@ def render():
             order_note = ("Цена покупателя есть не за весь период. Обновите заказы из Ozon или загрузите "
                           "CSV графика «Продажи моих товаров» за нужные даты.")
         elif sources == {"analytics"}:
-            order_note = "Заказано на сумму Ozon · цена покупателя по CSV из раздела «Продажи моих товаров»."
+            order_note = "Заказано на сумму Ozon · цена покупателя из раздела «Продажи моих товаров»."
         elif sources == {"postings"}:
             order_note = ("Заказано на сумму Ozon · цена покупателя из отчёта об отправлениях. "
                           "Сумма может отличаться от аналитики Ozon.")
         else:
-            order_note = ("Заказано на сумму Ozon · в первую очередь по CSV аналитики, остальные дни по отчёту "
+            order_note = ("Заказано на сумму Ozon · по аналитике, остальные дни по отчёту "
                           "об отправлениях. Сумма может отличаться от аналитики Ozon.")
 
     if facts.empty:
