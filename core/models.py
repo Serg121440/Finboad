@@ -126,6 +126,7 @@ class OrderLine(Base):
     sku = Column(String(50), nullable=False)
     qty = Column(Integer, default=0)
     amount = Column(Float, default=0.0)            # по цене продавца
+    buyer_amount = Column(Numeric(18, 2))         # Ozon, вся строка отправления, ₽
     cancelled = Column(Boolean, default=False)
     status = Column(String(40), default="")        # Ozon posting status; "" — неизвестно (WB, старые строки)
     posting = Column(String(80), default="")
@@ -135,6 +136,15 @@ class OrderLine(Base):
         UniqueConstraint("cabinet_id", "source_key"),
         Index("ix_fb_order_cab_date", "cabinet_id", "date"),
     )
+
+
+class OzonDailyOrderUnits(Base):
+    """Independent daily control from Ozon analytics, never extra posting lines."""
+    __tablename__ = "fb_ozon_daily_order_units"
+
+    cabinet_id = Column(Integer, ForeignKey("fb_cabinet.id", ondelete="CASCADE"), primary_key=True)
+    date = Column(Date, primary_key=True)
+    qty = Column(Integer, nullable=False)
 
 
 class OzonDailyOrderTotal(Base):

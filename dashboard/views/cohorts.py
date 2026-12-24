@@ -12,12 +12,21 @@ from dashboard.common import (
 from dashboard.selection import table_key
 from dashboard.theme import kpi_card
 from dashboard.xlsx import MIME, to_xlsx
-from pnl.cohorts import HISTORY_DAYS, weekly_cohorts
+from pnl.cohorts import HISTORY_DAYS, order_reconciliation, weekly_cohorts
+from sync.store import ozon_order_totals, ozon_order_units
 
 LABELS = {
     "period": "Даты заказов",
     "status": "Статус недели",
-    "ordered": "Заказано, шт",
+    "ordered": "В отправлениях, шт",
+    "buyer_amount": "По отчёту об отправлениях, ₽",
+    "cancelled_amount": "Отмены без продажи, ₽",
+    "refund_amount": "Сумма возвратов, ₽",
+    "open_amount": "В открытых заказах, ₽",
+    "pending_qty": "В открытых заказах, шт",
+    "priced_qty": "В прогнозе по цене отправления, шт",
+    "unpriced_qty": "Нет цены отправления, шт",
+    "unestimated_amount": "Открытые заказы без прогноза выручки, ₽",
     "revenue": "Выручка по начислениям, ₽",
     "forecast": "Ещё ожидается, ₽",
     "projected_revenue": "Факт + оценка, ₽",
@@ -29,7 +38,7 @@ LABELS = {
     "unestimated_qty": "Без оценки, шт",
     "sold": "Продано по начислениям, шт",
     "returned": "Возвраты, шт",
-    "cancelled_qty": "Отменено, шт",
+    "cancelled_qty": "Отмены и отказы без продажи, шт",
     "services": "Услуги и компенсации по заказам, ₽",
     "cogs": "Себестоимость по начислениям, ₽",
     "profit_forecast_revenue": "Выручка, учтённая в прогнозе результата, ₽",
@@ -44,11 +53,12 @@ PROFIT_ONLY = {
 
 SUMMARY_COLUMNS = {
     "period": "Неделя заказа",
-    "result": "Сейчас, ₽",
-    "profit_forecast_revenue": "Ещё выручки, ₽",
+    "forecast": "Ещё выручки, ₽",
+    "profit_forecast_revenue": "Из неё в расчёте прибыли, ₽",
+    "result": "Результат сейчас, ₽",
     "forecast_expenses": "Будущие расходы, ₽",
-    "forecast_result": "С оценкой, ₽",
-    "coverage": "Охват прогноза",
+    "forecast_result": "С прогнозом, ₽",
+    "coverage": "Охват прибыли",
     "status": "Статус",
 }
 
@@ -64,7 +74,8 @@ EXPECTED = "По историческому выкупу"
 ALL_KEPT = "Все открытые заказы выкупят"
 
 
-def _show_weeks(weeks: pd.DataFrame, start, end, through, cabinet_id, show_costs: bool, scenario: str):
+def _show_weeks(weeks: pd.DataFrame, start, end, through, cabinet_id, show_costs: bool, scenario: str,
+                *, order_total=None, analytics_qty=None, mismatches=(), complete=True, cabinet_name=""):
     complete_dates = weeks["week"].map(
         lambda week: f"{max(start, week):%d.%m.%Y} – {min(end, week + timedelta(days=6)):%d.%m.%Y}"
     )
@@ -75,16 +86,53 @@ def _show_weeks(weeks: pd.DataFrame, start, end, through, cabinet_id, show_costs
     unestimated = int(weeks["unestimated_qty"].sum())
     future_revenue = weeks["forecast"].sum(min_count=1) if pending == 0 or unestimated < pending else None
     revenue = weeks["revenue"].sum()
-    actual, forecast = st.columns(2)
+    amount, sources = order_total or (None, set())
+    source = {
+        frozenset({"analytics"}): "Аналитика Ozon",
+        frozenset({"postings"}): "Отчёт об отправлениях",
+        frozenset({"analytics", "postings"}): "Аналитика и отправления",
+    }.get(frozenset(sources), "Нет суммы за весь период")
+    ordered = weeks["ordered"].sum()
+    ordered_card, actual, forecast = st.columns(3)
+    with ordered_card:
+        qty_label = f"В отправлениях {num(ordered)} шт."
+        if analytics_qty is not None:
+            qty_label = f"В аналитике {num(analytics_qty)} шт. · {qty_label}"
+        kpi_card("Заказано на сумму", rub(amount), source, note=qty_label)
     with actual:
-        kpi_card("Выручка сейчас", rub(revenue), f"начислено по {through:%d.%m.%Y}")
+        kpi_card("Выручка сейчас" if complete else "Выручка по части заказов", rub(revenue),
+                 f"Начислено по {through:%d.%m.%Y}",
+                 note=f"Продажи {num(weeks['sold'].sum())} шт. · Возвраты {num(weeks['returned'].sum())} шт.")
     with forecast:
         estimated_revenue = revenue + future_revenue if future_revenue is not None else None
         revenue_info = f"Ещё ожидается {rub(future_revenue)}" if pd.notna(future_revenue) else ""
         if unestimated:
             revenue_info = f"{revenue_info} · Без оценки {num(unestimated)} шт.".strip(" ·")
-        label = "Выручка с частичной оценкой" if unestimated else "Выручка после завершения заказов"
-        kpi_card(label, rub(estimated_revenue), revenue_info)
+        label = "Выручка с частичной оценкой" if unestimated else "Выручка с прогнозом"
+        kpi_card(label, rub(estimated_revenue), revenue_info,
+                 note=f"Открытые заказы · оценено {num(pending - unestimated)} из {num(pending)} шт." if pending else "")
+    if mismatches:
+        dates = ", ".join(f"{day:%d.%m} ({num(a)} и {num(b)} шт.)" for day, a, b in mismatches[:4])
+        more = f" и ещё {len(mismatches) - 4} дн." if len(mismatches) > 4 else ""
+        st.warning(f"В аналитике и отправлениях Ozon разное количество товаров за {dates}{more}. "
+                   "Прогноз учитывает только товары с отправлением.")
+    bridge = order_reconciliation(weeks, float(amount) if amount is not None else None) if complete else pd.DataFrame()
+    with st.expander("Как из заказов получается выручка"):
+        st.caption("Сумма заказов включает отмены и возвраты. Начисления и прогноз привязаны к отправлениям. "
+                   "Расхождение источников не распределяем по товарам.")
+        if not bridge.empty:
+            st.dataframe(bridge, hide_index=True, width="stretch", column_config={
+                name: st.column_config.NumberColumn(format="%.2f ₽") for name in bridge.columns[1:]
+            })
+        elif weeks["unpriced_qty"].sum():
+            st.caption(f"У {num(weeks['unpriced_qty'].sum())} шт. нет цены покупателя. "
+                       "Для денежной сверки обновите данные за период.")
+        elif ordered:
+            st.caption("Денежная сверка появится после полной загрузки заказов и начислений.")
+        priced = weeks["priced_qty"].sum()
+        st.caption(f"Отмены и отказы без продажи {num(weeks['cancelled_qty'].sum())} шт. · "
+                   f"Прогноз по цене отправления {num(priced)} шт. · "
+                   f"По средней выручке товара {num(pending - unestimated - priced)} шт.")
     if show_costs:
         actual_result = weeks["result"].sum(min_count=len(weeks))
         missing = int(weeks["profit_unestimated_qty"].sum())
@@ -97,6 +145,10 @@ def _show_weeks(weeks: pd.DataFrame, start, end, through, cabinet_id, show_costs
             coverage = f"Оценено {num(pending - missing)} из {num(pending)} шт." if pending else ""
             label = "Результат с частичной оценкой" if missing else "Результат после завершения заказов"
             kpi_card(label, rub(estimated_result), coverage)
+        if missing > unestimated:
+            excluded = weeks["forecast"].sum() - weeks["profit_forecast_revenue"].sum()
+            st.caption(f"Для {num(missing - unestimated)} шт. известна только ожидаемая выручка "
+                       f"({rub(excluded)}). В прогноз прибыли она не входит, пока не хватает данных о расходах.")
 
     weeks["coverage"] = [
         f"{num(total - missing)} из {num(total)} шт." if total else "—"
@@ -108,8 +160,8 @@ def _show_weeks(weeks: pd.DataFrame, start, end, through, cabinet_id, show_costs
     }
     summary = weeks[list(summary_labels)].rename(columns=summary_labels)
     if show_costs:
-        st.caption("Будущие суммы в таблице относятся к заказам с оценкой и выручки, и расходов. "
-                   "Выберите строку, чтобы увидеть расчёт недели.")
+        st.caption("В «Ещё выручки» виден весь прогноз выручки. В прибыль входит только часть с оценкой расходов. "
+                   "Выберите неделю для разбора.")
     event = st.dataframe(
         summary, hide_index=True, width="stretch", on_select="rerun", selection_mode="single-row",
         key=table_key("cohort_week", (cabinet_id, start, end, tuple(weeks["week"]))),
@@ -127,38 +179,60 @@ def _show_weeks(weeks: pd.DataFrame, start, end, through, cabinet_id, show_costs
         st.caption(RESULT_NOTE)
     labels = {key: title for key, title in LABELS.items() if show_costs or key not in PROFIT_ONLY}
     out = weeks.assign(ads=-weeks["ads"], cogs=-weeks["cogs"])[list(labels)].rename(columns=labels)
-    header = [f"Заказы {start:%d.%m.%Y} – {end:%d.%m.%Y}. Срез на {through:%d.%m.%Y}.",
+    header = [f"Ozon · {cabinet_name or cabinet_id} · Заказы {start:%d.%m.%Y} – {end:%d.%m.%Y}. Срез на {through:%d.%m.%Y}.",
               f"Сценарий · {scenario}", MATCHING_NOTE]
+    if not complete:
+        header.append("Данные неполные. Прогноз и денежная сверка недоступны.")
     if show_costs:
         header.append(RESULT_NOTE)
-    st.download_button("Скачать Excel", to_xlsx([("Сводка", summary), ("Недели заказа", out)], header),
+    header.append(f"Заказано на сумму {rub(amount)} · {source}. В отправлениях {num(ordered)} шт.")
+    if analytics_qty is not None:
+        header.append(f"В аналитике Ozon {num(analytics_qty)} шт.")
+    sheets = [("Сводка", summary), ("Недели заказа", out)]
+    if not bridge.empty:
+        sheets.append(("Сверка выручки", bridge, ["#,##0.00 ₽;-#,##0.00 ₽"] * len(bridge)))
+    if mismatches:
+        sheets.append(("Расхождения", pd.DataFrame(mismatches, columns=["Дата", "В аналитике, шт", "В отправлениях, шт"])))
+    st.download_button("Скачать Excel", to_xlsx(sheets, header),
                        file_name=f"недели_заказа_{start:%Y%m%d}_{end:%Y%m%d}.xlsx", mime=MIME)
 
 
 def _week_details(row: pd.Series, show_costs: bool):
     with st.expander(f"Разбор недели · {row['period']}", expanded=True):
         st.caption(
-            f"Заказано {num(row['ordered'])} шт. · Отменено {num(row['cancelled_qty'])} шт. · "
+            f"В отправлениях {num(row['ordered'])} шт. · Отменено без продажи {num(row['cancelled_qty'])} шт. · "
             f"Доставлено без начислений {num(row['delivered_pending'])} шт. · В работе и доставке "
             f"{num(row['transit_pending'])} шт."
         )
+        st.write(f"Начислено {rub(row['revenue'])} · Ещё ожидается {rub(row['forecast'])} · "
+                 f"Без прогноза выручки {num(row['unestimated_qty'])} шт.")
         if not show_costs:
-            st.write(f"Начислено {rub(row['revenue'])} · Ещё ожидается {rub(row['forecast'])}")
             return
         if row["profit_unestimated_qty"] > 0:
             st.caption(f"Без прогноза результата {num(row['profit_unestimated_qty'])} шт. "
                        "По этим товарам пока не хватает истории начислений или себестоимости.")
+        effect = (row["forecast_result"] - row["result"]
+                  if pd.notna(row["forecast_result"]) and pd.notna(row["result"]) else None)
         values = [
-            ("Выручка за вычетом возвратов", row["revenue"], row["profit_forecast_revenue"]),
+            ("Выручка в расчёте результата", row["revenue"], row["profit_forecast_revenue"]),
             ("Услуги и корректировки Ozon", row["services"], row["forecast_services"]),
             ("Себестоимость", row["cogs"] if row["missing_cost"] == 0 else None, row["forecast_cogs"]),
             ("Реклама", row["ads"], None),
-            ("Результат после рекламы", row["result"], row["forecast_result"] - row["result"]),
+            ("Результат после рекламы", row["result"], effect),
         ]
         detail = pd.DataFrame([(label, rub(actual), rub(expected)) for label, actual, expected in values],
                               columns=["Показатель", "Уже учтено", "Ещё ожидается"])
         st.dataframe(detail, hide_index=True, width="stretch")
         st.markdown(f"**Результат с оценкой {rub(row['forecast_result'])}**")
+
+
+def _quantity_check(orders, cabinet_id, start, end, daily):
+    rows = orders[(orders["cabinet_id"] == cabinet_id) & orders["date"].between(start, end)
+                  & (orders["qty"] > 0)]
+    posted = rows.groupby("date")["qty"].sum().to_dict()
+    mismatch = [(day, qty, posted.get(day, 0)) for day, qty in sorted(daily.items()) if qty != posted.get(day, 0)]
+    total = sum(daily.values()) if len(daily) == (end - start).days + 1 else None
+    return total, mismatch
 
 
 def render():
@@ -196,7 +270,13 @@ def render():
         data, cabinet_id, f.date_from, end, through, forecast_available=forecast_available,
         history_from=history_from, assume_all_kept=scenario == ALL_KEPT,
     )
+    control = ozon_order_totals([cabinet_id], f.date_from, end).get(cabinet_id)
+    units, mismatches = _quantity_check(
+        data.orders, cabinet_id, f.date_from, end, ozon_order_units(cabinet_id, f.date_from, end),
+    )
     if report.empty:
+        if control is not None or units is not None:
+            st.write(f"Заказано на сумму {rub(control[0] if control else None)} · В аналитике {num(units)} шт.")
         st.info("За этот период заказы из API не найдены.")
         return
     if gaps:
@@ -208,11 +288,15 @@ def render():
         report["is_open"] = True
         report["result"] = float("nan")
     _show_weeks(report, f.date_from, end, through, cabinet_id, show_costs=not access().hide_cogs,
-                scenario=scenario)
+                scenario=scenario, order_total=control, analytics_qty=units, mismatches=mismatches,
+                complete=forecast_available, cabinet_name=f.cabinets.loc[f.cabinets["id"] == cabinet_id, "name"].iloc[0])
     with st.expander("Как считается прогноз"):
         st.markdown(
-            "Для доставленных заказов без начислений берём среднюю выручку на штуку по фактическим "
-            "продажам этого SKU. Для заказов в пути учитываем также долю выкупа среди заказов, "
+            "Для заказов с 1 декабря 2026 года берём сумму «Оплачено покупателем» из отчёта "
+            "по отправлениям Ozon в рублях. Это оценка, итоговое начисление может отличаться. "
+            "Если цену подтвердить нельзя или заказ сделан раньше, используем среднюю выручку по SKU. "
+            "Доставленные товары без начислений считаем по полной цене. "
+            "Для заказов в пути учитываем также долю выкупа среди заказов, "
             "оформленных не менее 21 дня назад. Средняя цена берётся по начислениям за последние 30 дней "
             "в пределах действующей схемы Ozon. Долю выкупа используем, когда в истории есть хотя бы 10 "
             "штук по этому SKU. В сценарии «Все открытые заказы выкупят» доля выкупа для заказов в пути "

@@ -205,20 +205,30 @@ def sync_ozon(cab: Cabinet, keys: dict, date_from: date, date_to: date, streams)
         try:
             total = 0
             report_from = max(date_from, now_msk().date() - timedelta(days=OZON_POSTING_REPORT_DAYS - 1))
-            report_orders = []
+            recent = []
             for a, b in _months(date_from, date_to):
-                rows = ozon_orders_from_postings(seller.postings(a, b))
-                rows = [r for r in rows if a <= r["date"] <= b]
-                total += store.replace_orders(cab.id, a, b, rows)
-                report_orders.extend(r for r in rows if r["date"] >= report_from)
-                run.update(rows=total, message=f"загружено по {b:%d.%m.%Y}")
+                rows = {}
+                for row in ozon_orders_from_postings(seller.postings(a, b)):
+                    if a <= row["date"] <= b:
+                        if rows.setdefault(row["source_key"], row) != row:
+                            raise ValueError("Разные данные одной строки отправления Ozon")
+                if a < report_from:
+                    old = [r for r in rows.values() if r["date"] < report_from]
+                    total += store.replace_ozon_orders(cab.id, a, min(b, report_from - timedelta(days=1)), old)
+                recent.extend(r for r in rows.values() if r["date"] >= report_from)
+                run.update(rows=total + len(recent), message=f"загружено по {b:%d.%m.%Y}")
             if report_from <= date_to:
+                units = totals = None
                 try:
-                    reports = seller.posting_reports(report_from, date_to) if report_orders else []
-                    totals = ozon_pnl.posting_buyer_totals(reports, report_orders, report_from, date_to)
-                    store.save_ozon_order_totals(cab.id, "postings", totals, period=(report_from, date_to))
+                    units = seller.ordered_units(report_from, date_to)
+                except Exception:
+                    log.exception("Ozon analytics order count for cabinet %s", cab.id)
+                try:
+                    reports = seller.posting_reports(report_from, date_to) if recent else []
+                    totals = ozon_pnl.posting_buyer_totals(reports, recent, report_from, date_to)
                 except Exception:
                     log.exception("Ozon buyer-price report for cabinet %s", cab.id)
+                total += store.replace_ozon_orders(cab.id, report_from, date_to, recent, totals, units)
             run.done(total)
             result["orders"] = total
         except Exception as e:

@@ -43,9 +43,10 @@ def read_order_analytics(content: bytes) -> dict[date, Decimal]:
 
 
 def posting_buyer_totals(reports: list[str], orders: list[dict], start: date, end: date) -> dict[date, Decimal]:
-    """Use a day's prices only if the reports cover all its units by posting and SKU."""
+    """Attach matched line amounts to orders. Only fully priced days get totals."""
     prices = defaultdict(lambda: Decimal(0))
     units = defaultdict(int)
+    invalid = set()
     for report in reports:
         rows = csv.DictReader(io.StringIO(report), delimiter=";")
         required = {"Номер отправления", "SKU", "Количество", "Оплачено покупателем", "Код валюты покупателя"}
@@ -53,25 +54,30 @@ def posting_buyer_totals(reports: list[str], orders: list[dict], start: date, en
             raise ValueError("Ozon postings report has no buyer-price fields")
         for row in rows:
             price, currency = row["Оплачено покупателем"], row["Код валюты покупателя"]
-            if not price or currency != "RUB":
-                continue
             key = row["Номер отправления"], row["SKU"]
+            if not price or currency != "RUB" or not all(key):
+                invalid.add(key)
+                continue
             qty = int(row["Количество"])
             if qty <= 0:
                 raise ValueError("Invalid Ozon posting quantity")
             prices[key] += _buyer_money(price) * qty
             units[key] += qty
-    expected = defaultdict(int)
-    for order in orders:
-        key = order["date"], order["posting"], order["sku"]
-        expected[key] += order["qty"]
     totals = {start + timedelta(days=offset): Decimal(0) for offset in range((end - start).days + 1)}
-    for (day, posting, sku), qty in expected.items():
-        key = posting, sku
-        if units[key] != qty:
+    seen = set()
+    for order in orders:
+        day = order["date"]
+        key = order["posting"], order["sku"]
+        if key in seen:
+            raise ValueError("Duplicate Ozon order line")
+        seen.add(key)
+        order.pop("buyer_amount", None)
+        if key in invalid or units[key] != order["qty"] or order["qty"] <= 0:
             totals.pop(day, None)
-        elif day in totals:
-            totals[day] += prices[key]
+        else:
+            order["buyer_amount"] = prices[key]
+            if day in totals:
+                totals[day] += prices[key]
     return totals
 
 

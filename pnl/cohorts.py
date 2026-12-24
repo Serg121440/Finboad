@@ -20,14 +20,45 @@ SERVICE_GROUPS = {
 }
 SERVICE_COLUMNS = ["commission", "acquiring", "delivery", "adjustment"]
 FORECAST_COLUMNS = ["profit_forecast_revenue", "forecast_services", "forecast_cogs"]
+BUYER_COLUMNS = ["buyer_amount", "cancelled_amount", "open_amount", "unestimated_amount"]
 
 
 def _week(days: pd.Series) -> pd.Series:
     return pd.to_datetime(days).dt.to_period("W-SUN").dt.start_time.dt.date
 
 
+def order_reconciliation(weeks: pd.DataFrame, ordered_amount: float | None) -> pd.DataFrame:
+    """Walk from the independent control total to revenue, without allocating its residual to orders."""
+    columns = ["Расчёт", "Изменение, ₽", "Сумма, ₽"]
+    if weeks.empty or weeks["unpriced_qty"].sum() or not weeks["ordered"].sum():
+        return pd.DataFrame(columns=columns)
+    postings = weeks["buyer_amount"].sum()
+    cancelled = weeks["cancelled_amount"].sum()
+    pending = weeks["open_amount"].sum()
+    refunds = weeks["refund_amount"].sum()
+    booked = weeks["revenue"].sum()
+    rows = []
+    if ordered_amount is not None:
+        rows.append(("Заказано на сумму", None, ordered_amount))
+        rows.append(("Разница между отправлениями и суммой заказов", postings - ordered_amount, postings))
+    else:
+        rows.append(("По отчёту об отправлениях", None, postings))
+    closed = postings - cancelled - pending
+    rows.extend([
+        ("Отмены и отказы без продажи", -cancelled, postings - cancelled),
+        ("Пока без начислений", -pending, closed),
+        ("Разница между ценой покупателя и начислением за продажу", booked - refunds - closed, booked - refunds),
+        ("Возвраты", refunds, booked),
+    ])
+    future = weeks["forecast"].sum(min_count=1)
+    if pd.notna(future) and weeks["pending_qty"].sum() > weeks["unestimated_qty"].sum():
+        label = "Прогноз по части открытых заказов" if weeks["unestimated_qty"].sum() else "Прогноз по открытым заказам"
+        rows.append((label, future, booked + future))
+    return pd.DataFrame(rows, columns=columns)
+
+
 def _forecast(orders, sales, through, history_from, assume_all_kept: bool):
-    """Price from booked sales; transit probability from older, matched orders."""
+    """Use a known order price in the new scheme, otherwise recent booked sales."""
     transit = orders["outcome"] == "transit"
     if assume_all_kept:
         chance = pd.Series(1.0, index=orders.index).where(transit)
@@ -47,7 +78,10 @@ def _forecast(orders, sales, through, history_from, assume_all_kept: bool):
     chance = chance.mask(orders["outcome"] == "delivered", 1.0)
     chance = chance.where(orders["date"] >= through - timedelta(days=45))
     expected_qty = orders["pending_qty"] * chance
-    return expected_qty, expected_qty * orders["sku"].map(prices)
+    unit_price = orders["buyer_amount"] / orders["qty"]
+    use_buyer = orders["new_scheme"] & unit_price.gt(0)
+    price = unit_price.where(use_buyer, orders["sku"].map(prices))
+    return expected_qty, expected_qty * price, use_buyer
 
 
 def _forecast_costs(d, orders, open_orders, matched, sales, articles, through, history_from):
@@ -114,6 +148,9 @@ def weekly_cohorts(d: Data, cabinet_id: int, date_from: date, date_to: date, thr
     orders["week"] = _week(orders["date"])
     orders["new_scheme"] = orders["date"] >= OZON_NEW_PRICES
     orders["known_order"] = orders["posting"].fillna("").ne("") & orders["sku"].fillna("").ne("")
+    if "buyer_amount" not in orders:
+        orders["buyer_amount"] = float("nan")
+    orders["buyer_amount"] = orders["buyer_amount"].astype(float).where(orders["known_order"])
     keys = orders.loc[orders["known_order"], KEY + ["date", "week"]].drop_duplicates(KEY)
 
     ledger = d.ledger[d.ledger["cabinet_id"] == cabinet_id].copy()
@@ -134,20 +171,28 @@ def weekly_cohorts(d: Data, cabinet_id: int, date_from: date, date_to: date, thr
     orders["pending_qty"] = remaining.where(~orders["outcome"].isin(["cancelled", "refused"]), 0)
     orders["delivered_pending"] = orders["pending_qty"].where(orders["outcome"] == "delivered", 0)
     orders["transit_pending"] = orders["pending_qty"].where(orders["outcome"] == "transit", 0)
-    orders["cancelled_qty"] = orders["qty"].where(orders["outcome"] == "cancelled", 0)
+    # A cancelled posting with a sale and reversal is a return, not a second loss.
+    orders["cancelled_qty"] = remaining - orders["pending_qty"]
     history_from = history_from or through - timedelta(days=HISTORY_DAYS)
     if forecast_available:
-        expected_qty, forecast = _forecast(
+        expected_qty, forecast, use_buyer = _forecast(
             orders, finance[finance["category"] == "sale"], through, history_from, assume_all_kept,
         )
         orders["expected_qty"] = expected_qty.where(orders["known_order"])
         orders["forecast"] = forecast.where(orders["known_order"])
+        orders["priced_qty"] = orders["pending_qty"].where(use_buyer & orders["forecast"].notna(), 0)
     else:
         orders["expected_qty"] = orders["forecast"] = float("nan")
+        orders["priced_qty"] = 0
     orders.loc[orders["pending_qty"] == 0, "forecast"] = 0.0
     orders["unestimated_qty"] = orders["pending_qty"].where(orders["forecast"].isna(), 0)
 
     chosen = orders[orders["date"].between(date_from, date_to)].copy()
+    price = chosen["buyer_amount"] / chosen["qty"]
+    chosen["cancelled_amount"] = price * chosen["cancelled_qty"]
+    chosen["open_amount"] = price * chosen["pending_qty"]
+    chosen["unestimated_amount"] = price * chosen["unestimated_qty"]
+    chosen["unpriced_qty"] = chosen["qty"].where(price.isna(), 0)
     articles = d.products.loc[d.products["cabinet_id"] == cabinet_id, ["sku", "article"]]
     open_orders = chosen[chosen["pending_qty"] > 0]
     chosen[FORECAST_COLUMNS] = 0.0
@@ -158,7 +203,8 @@ def weekly_cohorts(d: Data, cabinet_id: int, date_from: date, date_to: date, thr
     chosen["profit_unestimated_qty"] = chosen["pending_qty"].where(chosen["profit_forecast_revenue"].isna(), 0)
     weekly = chosen.groupby("week")[[
         "qty", "cancelled_qty", "sold", "returned", "pending_qty", "delivered_pending",
-        "transit_pending", "unestimated_qty", "profit_unestimated_qty",
+        "transit_pending", "unestimated_qty", "profit_unestimated_qty", "priced_qty", "unpriced_qty",
+        *BUYER_COLUMNS,
     ]].sum().rename(columns={"qty": "ordered"})
     weekly = weekly.join(chosen.groupby("week")[["forecast", *FORECAST_COLUMNS]].sum(min_count=1))
     weekly["forecast"] = weekly["forecast"].mask(
@@ -172,8 +218,9 @@ def weekly_cohorts(d: Data, cabinet_id: int, date_from: date, date_to: date, thr
     sold_items = revenue.merge(articles, on="sku", how="left", validate="many_to_one")
     sold_items["article"] = sold_items["article"].fillna("")
     sold_items = cogs_lines(d, sold_items)
+    sold_items["refund_amount"] = sold_items["amount"].where(sold_items["category"] == "return", 0)
     sold_items["missing_cost"] = sold_items["qty"].abs().where(~sold_items["has_cost"], 0)
-    actual = sold_items.groupby("week")[["amount", "cogs", "missing_cost"]].sum().rename(
+    actual = sold_items.groupby("week")[["amount", "refund_amount", "cogs", "missing_cost"]].sum().rename(
         columns={"amount": "revenue"}
     )
 
@@ -194,8 +241,9 @@ def weekly_cohorts(d: Data, cabinet_id: int, date_from: date, date_to: date, thr
         return weekly.reset_index()
     for col in ("ordered", "cancelled_qty", "sold", "returned", "pending_qty", "delivered_pending",
                 "transit_pending", "unestimated_qty", "profit_unestimated_qty", "revenue", "services",
-                "ads", "cogs", "missing_cost"):
+                "ads", "cogs", "missing_cost", "priced_qty", "unpriced_qty", "refund_amount", *BUYER_COLUMNS):
         weekly[col] = weekly[col].fillna(0)
+    weekly.loc[weekly["unpriced_qty"] > 0, BUYER_COLUMNS] = float("nan")
     weekly.loc[weekly["pending_qty"] == 0, ["forecast", *FORECAST_COLUMNS]] = 0.0
     if not forecast_available:
         weekly[["forecast", *FORECAST_COLUMNS]] = float("nan")
