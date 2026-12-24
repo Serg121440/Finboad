@@ -96,7 +96,7 @@ if acc.project_active:
         _page(ads.render, title="Реклама", icon=":material/campaign:", url_path="ads"),
     ]
     pages["Доп. инструменты"] = [
-        _page(cohorts.render, title="Выручка по неделям заказа", icon=":material/calendar_month:", url_path="cohorts"),
+        _page(cohorts.render, title="Прогноз по заказам Ozon", icon=":material/calendar_month:", url_path="cohorts"),
     ]
 if acc.can_manage_settings:
     pages.setdefault("Данные", []).extend([

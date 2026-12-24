@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from threading import Event
 
 import pytest
@@ -34,6 +35,27 @@ def _cabinet(name):
         s.add(cab)
         s.flush()
         return cab.id
+
+
+def test_buyer_price_coverage_and_analytics_override_for_each_project(projects_db):
+    owner = accounts.register("buyer.seller", PASSWORD, "Buyer's prices")
+    other_day = DAY + timedelta(days=1)
+    legacy_cabinet = _cabinet("Existing shop")
+    store.save_ozon_order_totals(legacy_cabinet, "analytics", {DAY: Decimal("99.99")})
+    with db.project_scope(owner.project_id):
+        cabinet = _cabinet("Seller")
+        assert legacy_cabinet == cabinet
+        assert store.ozon_order_totals([cabinet], DAY, DAY) == {}
+        store.save_ozon_order_totals(cabinet, "analytics", {DAY: Decimal(0)})
+        assert store.ozon_order_totals([cabinet], DAY, other_day) == {}
+        store.save_ozon_order_totals(cabinet, "postings", {DAY: Decimal("40"), other_day: Decimal("30.20")})
+        assert store.ozon_order_totals([cabinet], DAY, other_day) == {
+            cabinet: (Decimal("30.20"), {"analytics", "postings"}),
+        }
+        store.save_ozon_order_totals(cabinet, "postings", {}, period=(DAY, other_day))
+        assert store.ozon_order_totals([cabinet], DAY, other_day) == {}
+        assert store.ozon_order_totals([cabinet], DAY, DAY) == {cabinet: (Decimal(0), {"analytics"})}
+    assert store.ozon_order_totals([legacy_cabinet], DAY, DAY) == {legacy_cabinet: (Decimal("99.99"), {"analytics"})}
 
 
 def test_registration_creates_a_clean_workspace(projects_db):

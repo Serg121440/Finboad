@@ -157,10 +157,13 @@ def strip_html(total: dict, limit: float) -> str:
     drr = (total.get("drr") or 0) * 100
     scale = max(limit * 1.5, drr * 1.1, 1)
     cells = [
+        ("Заказано на сумму Ozon", rub(total["ozon_order_sum"]), "по цене покупателя")
+        if "ozon_order_sum" in total else
         ("Заказы", rub(total.get("ordered_sum")), f"выкуплено на {rub(total.get('revenue'))}"),
         ("Продано", f"{num(total.get('sold'))} шт", f"возвратов {num(total.get('returned'))} шт"),
         ("Реклама", rub(-total.get("ads", 0)),
-         f"{pct(total.get('drr_orders'))} к заказам" if total.get("drr_orders") is not None else " "),
+         f"{pct(total.get('drr_orders'))} к заказам по цене продавца"
+         if total.get("drr_orders") is not None else " "),
     ]
     out = "".join(f'<div class="fb-cell"><div class="fb-cell-label">{a}</div><div class="fb-cell-value">{b}</div>'
                   f'<div class="fb-cell-sub">{c}</div></div>' for a, b, c in cells)

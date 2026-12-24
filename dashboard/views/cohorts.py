@@ -60,9 +60,11 @@ RESULT_NOTE = (
     "Результат после рекламы и себестоимости, до налогов и общих расходов кабинета. "
     "В оценке учтена уже списанная реклама."
 )
+EXPECTED = "По историческому выкупу"
+ALL_KEPT = "Все открытые заказы выкупят"
 
 
-def _show_weeks(weeks: pd.DataFrame, start, end, through, cabinet_id, show_costs: bool):
+def _show_weeks(weeks: pd.DataFrame, start, end, through, cabinet_id, show_costs: bool, scenario: str):
     complete_dates = weeks["week"].map(
         lambda week: f"{max(start, week):%d.%m.%Y} – {min(end, week + timedelta(days=6)):%d.%m.%Y}"
     )
@@ -72,23 +74,29 @@ def _show_weeks(weeks: pd.DataFrame, start, end, through, cabinet_id, show_costs
     pending = int(weeks["pending_qty"].sum())
     unestimated = int(weeks["unestimated_qty"].sum())
     future_revenue = weeks["forecast"].sum(min_count=1) if pending == 0 or unestimated < pending else None
-    actual, forecast, result = st.columns(3)
+    revenue = weeks["revenue"].sum()
+    actual, forecast = st.columns(2)
     with actual:
-        actual_result = weeks["result"].sum(min_count=len(weeks))
-        value = actual_result if show_costs else weeks["revenue"].sum()
-        kpi_card("Результат сейчас" if show_costs else "Начисленная выручка", rub(value), f"по {through:%d.%m.%Y}")
+        kpi_card("Выручка сейчас", rub(revenue), f"начислено по {through:%d.%m.%Y}")
     with forecast:
-        kpi_card("Ожидаемая выручка", rub(future_revenue),
-                 f"Без оценки {num(unestimated)} шт." if unestimated else "")
-    with result:
-        if show_costs:
-            missing = int(weeks["profit_unestimated_qty"].sum())
-            effect = (weeks["forecast_result"] - weeks["result"]).sum(min_count=1)
-            estimated_result = actual_result + effect if pending == 0 or missing < pending else None
-            kpi_card("Результат с оценкой", rub(estimated_result),
-                     f"Оценено {num(pending - missing)} из {num(pending)} шт." if pending else "")
-        else:
-            kpi_card("Доставлено без начислений", f"{num(weeks['delivered_pending'].sum())} шт.")
+        estimated_revenue = revenue + future_revenue if future_revenue is not None else None
+        revenue_info = f"Ещё ожидается {rub(future_revenue)}" if pd.notna(future_revenue) else ""
+        if unestimated:
+            revenue_info = f"{revenue_info} · Без оценки {num(unestimated)} шт.".strip(" ·")
+        label = "Выручка с частичной оценкой" if unestimated else "Выручка после завершения заказов"
+        kpi_card(label, rub(estimated_revenue), revenue_info)
+    if show_costs:
+        actual_result = weeks["result"].sum(min_count=len(weeks))
+        missing = int(weeks["profit_unestimated_qty"].sum())
+        effect = (weeks["forecast_result"] - weeks["result"]).sum(min_count=1)
+        estimated_result = actual_result + effect if pending == 0 or missing < pending else None
+        current_profit, future_profit = st.columns(2)
+        with current_profit:
+            kpi_card("Результат сейчас", rub(actual_result), "после рекламы и себестоимости")
+        with future_profit:
+            coverage = f"Оценено {num(pending - missing)} из {num(pending)} шт." if pending else ""
+            label = "Результат с частичной оценкой" if missing else "Результат после завершения заказов"
+            kpi_card(label, rub(estimated_result), coverage)
 
     weeks["coverage"] = [
         f"{num(total - missing)} из {num(total)} шт." if total else "—"
@@ -119,7 +127,8 @@ def _show_weeks(weeks: pd.DataFrame, start, end, through, cabinet_id, show_costs
         st.caption(RESULT_NOTE)
     labels = {key: title for key, title in LABELS.items() if show_costs or key not in PROFIT_ONLY}
     out = weeks.assign(ads=-weeks["ads"], cogs=-weeks["cogs"])[list(labels)].rename(columns=labels)
-    header = [f"Заказы {start:%d.%m.%Y} – {end:%d.%m.%Y}. Срез на {through:%d.%m.%Y}.", MATCHING_NOTE]
+    header = [f"Заказы {start:%d.%m.%Y} – {end:%d.%m.%Y}. Срез на {through:%d.%m.%Y}.",
+              f"Сценарий · {scenario}", MATCHING_NOTE]
     if show_costs:
         header.append(RESULT_NOTE)
     st.download_button("Скачать Excel", to_xlsx([("Сводка", summary), ("Недели заказа", out)], header),
@@ -153,8 +162,8 @@ def _week_details(row: pd.Series, show_costs: bool):
 
 
 def render():
-    st.title("Выручка по неделям заказа")
-    st.caption("Результат по неделе заказа после рекламы и себестоимости, до налогов и общих расходов кабинета.")
+    st.title("Прогноз по заказам Ozon")
+    st.caption("Выручка и результат по неделям заказа. Заказы, которые ещё в пути или ждут начисления, входят в прогноз.")
     through = now_msk().date() - timedelta(days=1)
     f = period_filters("cohort", single_cabinet=True, marketplace="ozon", refresh_to=through)
     if f is None:
@@ -182,9 +191,10 @@ def render():
     history_from = max(through - timedelta(days=HISTORY_DAYS), finance_since, orders_since)
     if not imported.empty:
         history_from = max(history_from, imported.max() + timedelta(days=1))
+    scenario = st.radio("Сценарий выкупа", [EXPECTED, ALL_KEPT], horizontal=True, disabled=not forecast_available)
     report = weekly_cohorts(
         data, cabinet_id, f.date_from, end, through, forecast_available=forecast_available,
-        history_from=history_from,
+        history_from=history_from, assume_all_kept=scenario == ALL_KEPT,
     )
     if report.empty:
         st.info("За этот период заказы из API не найдены.")
@@ -197,14 +207,17 @@ def render():
     if gaps or imported_in_period:
         report["is_open"] = True
         report["result"] = float("nan")
-    _show_weeks(report, f.date_from, end, through, cabinet_id, show_costs=not access().hide_cogs)
+    _show_weeks(report, f.date_from, end, through, cabinet_id, show_costs=not access().hide_cogs,
+                scenario=scenario)
     with st.expander("Как считается прогноз"):
         st.markdown(
             "Для доставленных заказов без начислений берём среднюю выручку на штуку по фактическим "
             "продажам этого SKU. Для заказов в пути учитываем также долю выкупа среди заказов, "
             "оформленных не менее 21 дня назад. Средняя цена берётся по начислениям за последние 30 дней "
             "в пределах действующей схемы Ozon. Долю выкупа используем, когда в истории есть хотя бы 10 "
-            "штук по этому SKU. Будущую себестоимость считаем по ожидаемым выкупам. Для услуг Ozon берём "
+            "штук по этому SKU. В сценарии «Все открытые заказы выкупят» доля выкупа для заказов в пути "
+            "равна 100 %. Заказы старше 45 дней, отмены и отказы в прогноз не входят. "
+            "Будущую себестоимость считаем по ожидаемым выкупам. Для услуг Ozon берём "
             "начисления по этому SKU в том же тарифном периоде при наличии хотя бы трёх выкупов. "
             "Из оценки услуг вычитаем суммы, уже проведённые по этим отправлениям. "
             "Если данных о будущих расходах по товару не хватает, он остаётся за пределами прогноза результата."
