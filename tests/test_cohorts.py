@@ -49,6 +49,12 @@ def test_orders_keep_later_sales_returns_and_attached_costs_without_forecasting_
     assert week["result"] == -60
     assert week["is_open"]
 
+    full = weekly_cohorts(d, 1, date(2026, 12, 1), date(2026, 12, 6), date(2026, 12, 13),
+                          forecast_available=True, assume_all_kept=True).iloc[0]
+    assert full["forecast"] == (2 + 3) * 200
+    assert full["revenue"] == week["revenue"]
+    assert full["result"] == week["result"]
+
     next_sale = pd.DataFrame([dict(date=date(2026, 12, 14), posting="partial", sku="A",
                                    category="sale", qty=1, amount=200, cabinet_id=1)])
     d.ledger = pd.concat([d.ledger, next_sale], ignore_index=True)
@@ -111,6 +117,12 @@ def test_profit_estimate_subtracts_only_unbooked_costs():
     assert before["forecast_cogs"] == -120
     assert before["forecast_result"] == 150
     assert before["profit_unestimated_qty"] == 0
+
+    d.orders.loc[d.orders["posting"] == "pending", "status"] = "delivering"
+    full = weekly_cohorts(d, 1, d0, d1, d1, forecast_available=True, assume_all_kept=True).iloc[0]
+    assert full["result"] == before["result"]
+    assert full["forecast_result"] == before["forecast_result"]
+    assert full["forecast_expenses"] == 225
 
     next_day = date(2026, 12, 14)
     new_accruals = pd.DataFrame([

@@ -1,12 +1,13 @@
 """Idempotent writes: a re-sync of the same period replaces rows instead of duplicating them."""
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from decimal import Decimal
 
 from sqlalchemy import and_, delete, select
 
 from core.db import session
 from core.models import (
-    AdCampaign, AdSpend, CommissionTariff, LedgerEntry, OrderLine, Product, SyncCursor,
+    AdCampaign, AdSpend, CommissionTariff, LedgerEntry, OrderLine, OzonDailyOrderTotal, Product, SyncCursor,
 )
 
 CHUNK = 2000
@@ -67,6 +68,49 @@ def replace_orders(cabinet_id: int, date_from: date, date_to: date, rows: list[d
         s.execute(delete(OrderLine).where(and_(
             OrderLine.cabinet_id == cabinet_id, OrderLine.date >= date_from, OrderLine.date <= date_to)))
     return _insert(OrderLine, cabinet_id, rows)
+
+
+def save_ozon_order_totals(cabinet_id: int, source: str, amounts: dict[date, Decimal], *,
+                           period: tuple[date, date] | None = None) -> None:
+    """Replace a report window or upsert selected analytics days in one transaction."""
+    model = OzonDailyOrderTotal
+    with session() as s:
+        if s.get_bind().dialect.name == "postgresql":
+            from sqlalchemy.dialects.postgresql import insert
+        else:
+            from sqlalchemy.dialects.sqlite import insert
+
+        if amounts:
+            statement = insert(model).values([
+                {"cabinet_id": cabinet_id, "date": day, "source": source, "amount": amount}
+                for day, amount in amounts.items()
+            ])
+            s.execute(statement.on_conflict_do_update(
+                index_elements=[model.cabinet_id, model.date, model.source],
+                set_={"amount": statement.excluded.amount},
+            ))
+        if period:
+            s.execute(delete(model).where(
+                model.cabinet_id == cabinet_id, model.source == source,
+                model.date.between(*period), model.date.not_in(amounts),
+            ))
+
+
+def ozon_order_totals(cabinet_ids: list[int], start: date, end: date) -> dict[int, tuple[Decimal, set[str]]]:
+    """Prefer the cabinet's analytics export for each day, including explicit zeroes."""
+    model = OzonDailyOrderTotal
+    with session() as s:
+        rows = s.execute(select(model.cabinet_id, model.date, model.source, model.amount).where(
+            model.cabinet_id.in_(cabinet_ids), model.date.between(start, end),
+        )).all()
+    daily = {(cabinet, day): (source, amount) for cabinet, day, source, amount in rows if source == "postings"}
+    daily.update({(cabinet, day): (source, amount) for cabinet, day, source, amount in rows if source == "analytics"})
+    totals = {}
+    for cabinet in cabinet_ids:
+        days = [daily.get((cabinet, start + timedelta(days=i))) for i in range((end - start).days + 1)]
+        if days and all(day is not None for day in days):
+            totals[cabinet] = (sum(amount for _, amount in days), {source for source, _ in days})
+    return totals
 
 
 def replace_ads(cabinet_id: int, date_from: date, date_to: date, rows: list[dict],

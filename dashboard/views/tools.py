@@ -11,7 +11,7 @@ def render():
     st.title("Доп. инструменты")
     pricing.render()
     st.divider()
-    if can_go("cohorts") and st.button("Выручка по неделям заказа", icon=":material/calendar_month:"):
+    if can_go("cohorts") and st.button("Прогноз по заказам Ozon", icon=":material/calendar_month:"):
         go("cohorts")
     st.subheader("В разработке")
     with card():

@@ -29,6 +29,7 @@ log = logging.getLogger("finboard.sync")
 REFRESH_DAYS = 14          # re-read this many recent days on every incremental run
 DEFAULT_HISTORY_DAYS = 90  # first load when the cabinet has no explicit start date
 ORDER_STATUS_DAYS = 45     # orders are re-read this far back daily: delivered / cancelled come later
+OZON_POSTING_REPORT_DAYS = 90
 _LOCK = threading.Lock()
 _running: set[tuple[str, int]] = set()
 _ENTITY_LOCK = threading.Lock()  # find-or-create by INN must not race between cabinets
@@ -203,11 +204,21 @@ def sync_ozon(cab: Cabinet, keys: dict, date_from: date, date_to: date, streams)
         run = Run(cab.id, "orders", date_from, date_to)
         try:
             total = 0
+            report_from = max(date_from, now_msk().date() - timedelta(days=OZON_POSTING_REPORT_DAYS - 1))
+            report_orders = []
             for a, b in _months(date_from, date_to):
                 rows = ozon_orders_from_postings(seller.postings(a, b))
                 rows = [r for r in rows if a <= r["date"] <= b]
                 total += store.replace_orders(cab.id, a, b, rows)
+                report_orders.extend(r for r in rows if r["date"] >= report_from)
                 run.update(rows=total, message=f"загружено по {b:%d.%m.%Y}")
+            if report_from <= date_to:
+                try:
+                    reports = seller.posting_reports(report_from, date_to) if report_orders else []
+                    totals = ozon_pnl.posting_buyer_totals(reports, report_orders, report_from, date_to)
+                    store.save_ozon_order_totals(cab.id, "postings", totals, period=(report_from, date_to))
+                except Exception:
+                    log.exception("Ozon buyer-price report for cabinet %s", cab.id)
             run.done(total)
             result["orders"] = total
         except Exception as e:

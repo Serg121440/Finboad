@@ -9,7 +9,7 @@ fixed costs and tax settings.
 from datetime import datetime, timezone, timedelta
 
 from sqlalchemy import (
-    Boolean, Column, Date, DateTime, Float, ForeignKey, Integer, String, Text,
+    Boolean, Column, Date, DateTime, Float, ForeignKey, Integer, Numeric, String, Text,
     UniqueConstraint, Index,
 )
 
@@ -135,6 +135,16 @@ class OrderLine(Base):
         UniqueConstraint("cabinet_id", "source_key"),
         Index("ix_fb_order_cab_date", "cabinet_id", "date"),
     )
+
+
+class OzonDailyOrderTotal(Base):
+    """Buyer-price order totals by day, from postings or the seller's analytics export."""
+    __tablename__ = "fb_ozon_daily_order_total"
+
+    cabinet_id = Column(Integer, ForeignKey("fb_cabinet.id", ondelete="CASCADE"), primary_key=True)
+    date = Column(Date, primary_key=True)
+    source = Column(String(16), primary_key=True)  # postings | analytics
+    amount = Column(Numeric(18, 2), nullable=False)
 
 
 class AdSpend(Base):

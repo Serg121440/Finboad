@@ -167,6 +167,42 @@ class SellerClient:
                 break
         return out
 
+    def posting_reports(self, date_from: date, date_to: date) -> list[str]:
+        """CSV reports for both schemes, including the amount paid by the buyer."""
+        filters = {
+            "processed_at_from": f"{date_from - timedelta(days=1):%Y-%m-%d}T21:00:00Z",
+            "processed_at_to": f"{date_to:%Y-%m-%d}T20:59:59Z",
+        }
+        codes = []
+        for scheme in ("fbo", "fbs"):
+            created = self.post("/v1/report/postings/create", {
+                "filter": dict(filters, delivery_schema=[scheme]), "language": "DEFAULT",
+            }, retries=2)
+            codes.append(created["result"]["code"])
+
+        reports = []
+        deadline = time.monotonic() + 90
+        for code in codes:
+            while time.monotonic() < deadline:
+                report = self.post("/v1/report/info", {"code": code}, retries=2)["result"]
+                if report["status"] == "success":
+                    url = report.get("file", "")
+                    if not url.startswith("https://"):
+                        raise OzonError("Ozon не вернул HTTPS-ссылку на CSV отправлений")
+                    try:
+                        response = requests.get(url, timeout=30)
+                        response.raise_for_status()
+                    except requests.RequestException:
+                        raise OzonError("Не удалось скачать CSV отправлений Ozon") from None
+                    reports.append(response.content.decode("utf-8-sig"))
+                    break
+                if report["status"] not in ("waiting", "processing"):
+                    raise OzonError("Ozon не сформировал CSV отправлений")
+                time.sleep(2)
+            else:
+                raise OzonError("Истекло время ожидания CSV отправлений Ozon")
+        return reports
+
 
 class PerformanceClient:
     def __init__(self, client_id: str, client_secret: str):

@@ -12,8 +12,10 @@ from dashboard.nav import can_go, go
 from dashboard.theme import tree_table
 from pnl.categories import CATEGORIES
 from pnl.engine import DETAIL_LINES
+from sync.store import ozon_order_totals
 
 ROWS = [
+    ("ozon_order_sum", "Заказано на сумму Ozon (цена покупателя), ₽", "rub"),
     ("ordered_sum", "Заказы по цене продавца, ₽", "rub"),
     ("ordered_qty", "Заказы, шт", "num"),
     ("revenue", "Выручка за вычетом возвратов", "rub"),
@@ -124,7 +126,10 @@ def _html_rows(rows: list[dict]) -> list[dict]:
 
 
 def _show(cols: dict, scopes: list, details: pd.DataFrame) -> list[dict]:
-    rows = table_rows(cols, scopes, details, _hidden())
+    hidden = _hidden()
+    if not any("ozon_order_sum" in column for column in cols.values()):
+        hidden.add("ozon_order_sum")
+    rows = table_rows(cols, scopes, details, hidden)
     tree_table(list(cols), _html_rows(rows))
     return rows
 
@@ -198,6 +203,9 @@ def render():
     cab_mp = dict(zip(f.cabinets["id"], f.cabinets["marketplace"]))
     facts = facts.assign(mp=facts["cabinet_id"].map(cab_mp))
     orders = orders.assign(mp=orders["cabinet_id"].map(cab_mp)) if not orders.empty else orders
+    ozon_ids = [i for i in f.cabinet_ids if cab_mp.get(i) == "ozon"]
+    buyer_totals = ozon_order_totals(ozon_ids, f.date_from, f.date_to) if ozon_ids else {}
+    has_ozon_orders = bool(buyer_totals) or (not orders.empty and orders["mp"].eq("ozon").any())
 
     fixed_sel = fixed
     if not fixed.empty:
@@ -211,19 +219,19 @@ def render():
     st.caption(f"{f.date_from:%d.%m.%Y} — {f.date_to:%d.%m.%Y} · база: выкупы по дате начисления в отчёте "
                "маркетплейса · заказы по дате заказа")
 
-    if facts.empty:
+    if facts.empty and not has_ozon_orders:
         st.warning("За период нет данных. Проверьте загрузку на странице «Кабинеты и налоги».")
         return
 
     from dashboard.views.products import attention_counts, drr_limit, product_table
     limit = drr_limit()
-    watch = attention_issues(attention_counts(product_table(f, res)[1], limit), limit)
+    watch = attention_issues(attention_counts(product_table(f, res)[1], limit), limit) if not facts.empty else []
     issues = quality_block(f, res, watch, key="q_sum", compact=True)
     final = "" if not any(i.blocking for i in issues) else " (предварительно)"
 
     cols, scopes = {}, []
     for mp in ("wb", "ozon"):
-        if (facts["mp"] == mp).any():
+        if (facts["mp"] == mp).any() or (mp == "ozon" and has_ozon_orders):
             cols[MP_NAMES[mp]] = _column(facts[facts["mp"] == mp],
                                          orders[orders["mp"] == mp] if not orders.empty else orders,
                                          fixed_by_mp.get(mp, 0.0))
@@ -232,25 +240,47 @@ def render():
     cols["Всего"] = total
     scopes.append(list(f.cabinet_ids))
 
-    from dashboard.views import summary_hero
-    from dashboard.views.products_overview import previous_period
-    p0, p1, label = previous_period(f.date_from, f.date_to)
-    ids = tuple(sorted(f.cabinet_ids))
-    summary_hero.render(f, res, total, final, issues + watch, limit,
-                        daily_results_for(f.date_from, f.date_to, ids, data_version()),
-                        daily_results_for(p0, p1, ids, data_version()), p0, p1, label, hide_cogs=bool(_hidden()))
-    ozon_ids = [i for i in f.cabinet_ids if cab_mp.get(i) == "ozon"]
+    order_note = ""
+    if ozon_ids:
+        amount = float(sum(value for value, _ in buyer_totals.values())) if len(buyer_totals) == len(ozon_ids) else None
+        total["ozon_order_sum"] = amount
+        if MP_NAMES["ozon"] in cols:
+            cols[MP_NAMES["ozon"]]["ozon_order_sum"] = amount
+        sources = set().union(*(source for _, source in buyer_totals.values()))
+        if amount is None:
+            order_note = ("Цена покупателя есть не за весь период. Обновите заказы из Ozon или загрузите "
+                          "CSV графика «Продажи моих товаров» за нужные даты.")
+        elif sources == {"analytics"}:
+            order_note = "Заказано на сумму Ozon · цена покупателя по CSV из раздела «Продажи моих товаров»."
+        elif sources == {"postings"}:
+            order_note = ("Заказано на сумму Ozon · цена покупателя из отчёта об отправлениях. "
+                          "Сумма может отличаться от аналитики Ozon.")
+        else:
+            order_note = ("Заказано на сумму Ozon · в первую очередь по CSV аналитики, остальные дни по отчёту "
+                          "об отправлениях. Сумма может отличаться от аналитики Ozon.")
+
+    if facts.empty:
+        st.info("Заказы уже есть. Начислений за выбранный период пока нет.")
+    else:
+        from dashboard.views import summary_hero
+        from dashboard.views.products_overview import previous_period
+        p0, p1, label = previous_period(f.date_from, f.date_to)
+        ids = tuple(sorted(f.cabinet_ids))
+        summary_hero.render(f, res, total, final, issues + watch, limit,
+                            daily_results_for(f.date_from, f.date_to, ids, data_version()),
+                            daily_results_for(p0, p1, ids, data_version()), p0, p1, label, hide_cogs=bool(_hidden()))
     if ozon_ids and can_go("cohorts"):
         a, b = st.columns([3, 2], vertical_alignment="center")
-        a.caption("В финрезультат уже входят начисленные расходы. Ожидаемые начисления по заказам Ozon "
-                  "можно посмотреть по неделям заказа.")
-        if b.button("Выручка по неделям заказа", icon=":material/calendar_month:", width="stretch"):
+        a.caption("Посмотрите, какой результат ожидается, когда по открытым заказам Ozon пройдут выкупы и начисления.")
+        if b.button("Прогноз по заказам Ozon", icon=":material/calendar_month:", width="stretch"):
             cabinet = f.cabinets.loc[f.cabinets["id"] == ozon_ids[0]].iloc[0]
             show_period(f.date_from, f.date_to, key="cohort")
             st.session_state.pop("cohort_cab", None)
             go("cohorts", keep_cohort_cab=cabinet_label(cabinet))
     st.subheader("Отчёт")
 
+    if order_note:
+        st.caption(order_note)
     if "_common" in fixed_by_mp and len(cols) > 1:
         st.caption(f"Постоянные расходы без привязки к кабинету ({rub(fixed_by_mp['_common'])}) входят только в «Всего».")
     st.caption("Строки со стрелкой ▸ раскрываются до групп и типов начислений из отчёта маркетплейса. "
@@ -263,16 +293,22 @@ def render():
         by, by_scopes = {}, []
         for _, c in f.cabinets[f.cabinets["id"].isin(f.cabinet_ids)].iterrows():
             fc = facts[facts["cabinet_id"] == c["id"]]
-            if fc.empty:
-                continue
             oc = orders[orders["cabinet_id"] == c["id"]] if not orders.empty else orders
+            if fc.empty and (c["marketplace"] != "ozon" or (oc.empty and c["id"] not in buyer_totals)):
+                continue
             fxc = float(fixed_sel[fixed_sel["cabinet_id"] == c["id"]]["amount"].sum()) if not fixed_sel.empty else 0.0
-            by[f"{MP_NAMES[c['marketplace']]} · {c['name']}"] = _column(fc, oc, fxc)
+            column = _column(fc, oc, fxc)
+            if c["marketplace"] == "ozon":
+                value = buyer_totals.get(c["id"])
+                column["ozon_order_sum"] = float(value[0]) if value is not None else None
+            by[f"{MP_NAMES[c['marketplace']]} · {c['name']}"] = column
             by_scopes.append([c["id"]])
         if by:
             sections.append(("По кабинетам", list(by), _show(by, by_scopes, res.details)))
 
     header = [f"Финансовый результат {f.date_from:%d.%m.%Y} — {f.date_to:%d.%m.%Y}", status_line(issues)]
+    if order_note:
+        header.append(order_note)
     st.download_button("Скачать Excel", excel_report(sections, header), type="secondary",
                        file_name=f"финрезультат_{f.date_from:%Y%m%d}_{f.date_to:%Y%m%d}.xlsx",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")

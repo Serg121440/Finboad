@@ -9,13 +9,70 @@ The API puts sale proceeds (including applicable loyalty contributions) in
 it reports the service fee recalculation separately in `commission.bonus`.
 """
 
+import csv
+import io
 import json
 import os
-from datetime import date, datetime
+from collections import defaultdict
+from datetime import date, datetime, timedelta
+from decimal import Decimal
 
 from pnl.categories import OZON_TYPES, OZON_REPORT_TYPES, OZON_REPORT_GROUPS
 
 _TYPES_FILE = os.path.join(os.path.dirname(__file__), "ozon_accrual_types.json")
+
+
+def _buyer_money(value: str) -> Decimal:
+    amount = Decimal("".join(value.split()).replace(",", "."))
+    if not amount.is_finite() or amount < 0:
+        raise ValueError("Invalid buyer price")
+    return amount
+
+
+def read_order_analytics(content: bytes) -> dict[date, Decimal]:
+    """Read the date columns of Ozon's «Продажи моих товаров» chart CSV."""
+    header, *rows = csv.reader(io.StringIO(content.decode("utf-8-sig")), delimiter=";")
+    if len(header) < 2 or header[0].strip().casefold() != "дата":
+        raise ValueError("Ozon analytics date header is missing")
+    days = [date.fromisoformat(value.strip()) for value in header[1:]]
+    matches = [row for row in rows if row and
+               " ".join(row[0].casefold().split()).startswith("заказано на сумму (по цене реализации)")]
+    if len(matches) != 1 or len(matches[0]) != len(header) or len(set(days)) != len(days):
+        raise ValueError("Ozon buyer-price analytics row is missing or ambiguous")
+    return dict(zip(days, map(_buyer_money, matches[0][1:])))
+
+
+def posting_buyer_totals(reports: list[str], orders: list[dict], start: date, end: date) -> dict[date, Decimal]:
+    """Use a day's prices only if the reports cover all its units by posting and SKU."""
+    prices = defaultdict(lambda: Decimal(0))
+    units = defaultdict(int)
+    for report in reports:
+        rows = csv.DictReader(io.StringIO(report), delimiter=";")
+        required = {"Номер отправления", "SKU", "Количество", "Оплачено покупателем", "Код валюты покупателя"}
+        if not required.issubset(rows.fieldnames or []):
+            raise ValueError("Ozon postings report has no buyer-price fields")
+        for row in rows:
+            price, currency = row["Оплачено покупателем"], row["Код валюты покупателя"]
+            if not price or currency != "RUB":
+                continue
+            key = row["Номер отправления"], row["SKU"]
+            qty = int(row["Количество"])
+            if qty <= 0:
+                raise ValueError("Invalid Ozon posting quantity")
+            prices[key] += _buyer_money(price) * qty
+            units[key] += qty
+    expected = defaultdict(int)
+    for order in orders:
+        key = order["date"], order["posting"], order["sku"]
+        expected[key] += order["qty"]
+    totals = {start + timedelta(days=offset): Decimal(0) for offset in range((end - start).days + 1)}
+    for (day, posting, sku), qty in expected.items():
+        key = posting, sku
+        if units[key] != qty:
+            totals.pop(day, None)
+        elif day in totals:
+            totals[day] += prices[key]
+    return totals
 
 
 def load_types(api_types: list | None = None) -> dict[int, dict]:

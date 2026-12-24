@@ -26,11 +26,16 @@ def _week(days: pd.Series) -> pd.Series:
     return pd.to_datetime(days).dt.to_period("W-SUN").dt.start_time.dt.date
 
 
-def _forecast(orders, sales, through, history_from):
+def _forecast(orders, sales, through, history_from, assume_all_kept: bool):
     """Price from booked sales; transit probability from older, matched orders."""
-    mature = orders[orders["date"].between(history_from, through - timedelta(days=21))]
-    stats = mature.groupby("sku")[["qty", "kept"]].sum()
-    rates = (stats["kept"] / stats["qty"]).where(stats["qty"] >= MIN_ORDER_SAMPLE)
+    transit = orders["outcome"] == "transit"
+    if assume_all_kept:
+        chance = pd.Series(1.0, index=orders.index).where(transit)
+    else:
+        mature = orders[orders["date"].between(history_from, through - timedelta(days=21))]
+        stats = mature.groupby("sku")[["qty", "kept"]].sum()
+        rates = (stats["kept"] / stats["qty"]).where(stats["qty"] >= MIN_ORDER_SAMPLE)
+        chance = orders["sku"].map(rates).where(transit)
 
     price_from = through - timedelta(days=29)
     if through >= OZON_NEW_PRICES:
@@ -39,7 +44,6 @@ def _forecast(orders, sales, through, history_from):
     values = recent.groupby("sku")[["amount", "qty"]].sum()
     prices = values["amount"] / values["qty"]
 
-    chance = orders["sku"].map(rates).where(orders["outcome"] == "transit")
     chance = chance.mask(orders["outcome"] == "delivered", 1.0)
     chance = chance.where(orders["date"] >= through - timedelta(days=45))
     expected_qty = orders["pending_qty"] * chance
@@ -101,7 +105,8 @@ def _forecast_costs(d, orders, open_orders, matched, sales, articles, through, h
 
 
 def weekly_cohorts(d: Data, cabinet_id: int, date_from: date, date_to: date, through: date,
-                   *, forecast_available: bool, history_from: date | None = None) -> pd.DataFrame:
+                   *, forecast_available: bool, history_from: date | None = None,
+                   assume_all_kept: bool = False) -> pd.DataFrame:
     """One row per order week, including later accruals through the observation date."""
     orders = d.orders[d.orders["cabinet_id"] == cabinet_id].copy()
     orders = orders[(orders["qty"] > 0) & (orders["date"] <= through)]
@@ -132,7 +137,9 @@ def weekly_cohorts(d: Data, cabinet_id: int, date_from: date, date_to: date, thr
     orders["cancelled_qty"] = orders["qty"].where(orders["outcome"] == "cancelled", 0)
     history_from = history_from or through - timedelta(days=HISTORY_DAYS)
     if forecast_available:
-        expected_qty, forecast = _forecast(orders, finance[finance["category"] == "sale"], through, history_from)
+        expected_qty, forecast = _forecast(
+            orders, finance[finance["category"] == "sale"], through, history_from, assume_all_kept,
+        )
         orders["expected_qty"] = expected_qty.where(orders["known_order"])
         orders["forecast"] = forecast.where(orders["known_order"])
     else:

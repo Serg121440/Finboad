@@ -2,6 +2,7 @@
 
 import logging
 import re
+from decimal import InvalidOperation
 
 import pandas as pd
 import streamlit as st
@@ -31,6 +32,24 @@ def _add_cabinet(expanded: bool):
                 st.rerun()
 
 
+def _ozon_order_analytics(cabinet_id: int):
+    with st.expander("Ozon · Заказано на сумму"):
+        st.caption("В Ozon откройте «Продажи моих товаров», выберите период и график по дням, "
+                   "снимите фильтры по товарам и скачайте CSV графика. За его даты Finboard покажет "
+                   "сумму заказов по цене покупателя из аналитики Ozon.")
+        report = st.file_uploader("CSV графика продаж Ozon", type=["csv"], key=f"oz_order_analytics_{cabinet_id}")
+        if report and st.button("Импортировать сумму заказов"):
+            try:
+                totals = ozon_pnl.read_order_analytics(report.getvalue())
+            except (ValueError, InvalidOperation):
+                st.error("В CSV нужна строка «Заказано на сумму (по цене реализации)» и даты по дням. "
+                         "Скачайте CSV графика из раздела «Продажи моих товаров» в Ozon.")
+                return
+            store.save_ozon_order_totals(cabinet_id, "analytics", totals)
+            st.success(f"Сумма заказов за {min(totals):%d.%m.%Y}–{max(totals):%d.%m.%Y}: "
+                       f"{rub(sum(totals.values()))}.")
+
+
 def render():
     acc = access()
     if not acc.can_upload:
@@ -47,6 +66,7 @@ def render():
     labels = {cabinet_label(r): r for _, r in cabs.iterrows()}
     cab = labels[st.selectbox("Кабинет", list(labels))]
     if cab["marketplace"] == "ozon":
+        _ozon_order_analytics(int(cab["id"]))
         st.markdown("**Ozon: «Отчёт по начислениям»** (Финансы → Начисления → Скачать отчёт, xlsx)")
         up = st.file_uploader("Файл xlsx", type=["xlsx"], key="oz_up")
         if up and st.button("Загрузить", type="primary"):
