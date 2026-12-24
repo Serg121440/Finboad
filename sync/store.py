@@ -7,7 +7,8 @@ from sqlalchemy import and_, delete, select
 
 from core.db import session
 from core.models import (
-    AdCampaign, AdSpend, CommissionTariff, LedgerEntry, OrderLine, OzonDailyOrderTotal, Product, SyncCursor,
+    AdCampaign, AdSpend, CommissionTariff, LedgerEntry, OrderLine, OzonDailyOrderTotal, OzonDailyOrderUnits,
+    Product, SyncCursor,
 )
 
 CHUNK = 2000
@@ -68,6 +69,51 @@ def replace_orders(cabinet_id: int, date_from: date, date_to: date, rows: list[d
         s.execute(delete(OrderLine).where(and_(
             OrderLine.cabinet_id == cabinet_id, OrderLine.date >= date_from, OrderLine.date <= date_to)))
     return _insert(OrderLine, cabinet_id, rows)
+
+
+def replace_ozon_orders(cabinet_id: int, start: date, end: date, rows: list[dict],
+                        totals: dict[date, Decimal] | None = None, units: dict[date, int] | None = None) -> int:
+    """Commit a consistent snapshot. A failed optional report must not erase known prices."""
+    with session() as s:
+        window = (OrderLine.cabinet_id == cabinet_id, OrderLine.date.between(start, end))
+        if totals is None:
+            previous = {(r.date, r.posting, r.sku, r.qty): r.buyer_amount for r in s.execute(
+                select(OrderLine.date, OrderLine.posting, OrderLine.sku, OrderLine.qty,
+                       OrderLine.buyer_amount).where(*window)
+            )}
+            changed = set()
+            for row in rows:
+                key = row["date"], row["posting"], row["sku"], row["qty"]
+                if key not in previous:
+                    changed.add(row["date"])
+                row["buyer_amount"] = previous.pop(key, None)
+            changed.update(key[0] for key in previous)
+            if changed:
+                # An earlier postings total no longer covers exactly these lines.
+                model = OzonDailyOrderTotal
+                s.execute(delete(model).where(model.cabinet_id == cabinet_id, model.source == "postings",
+                                              model.date.in_(changed)))
+        s.execute(delete(OrderLine).where(*window))
+        for i in range(0, len(rows), CHUNK):
+            s.bulk_insert_mappings(OrderLine, [dict(r, cabinet_id=cabinet_id) for r in rows[i:i + CHUNK]])
+        if totals is not None:
+            model = OzonDailyOrderTotal
+            s.execute(delete(model).where(model.cabinet_id == cabinet_id, model.source == "postings",
+                                          model.date.between(start, end)))
+            upsert_ozon_order_totals(s, cabinet_id, "postings", totals)
+        if units is not None:
+            model = OzonDailyOrderUnits
+            s.execute(delete(model).where(model.cabinet_id == cabinet_id, model.date.between(start, end)))
+            s.add_all([model(cabinet_id=cabinet_id, date=day, qty=qty) for day, qty in units.items()])
+    return len(rows)
+
+
+def ozon_order_units(cabinet_id: int, start: date, end: date) -> dict[date, int]:
+    model = OzonDailyOrderUnits
+    with session() as s:
+        return dict(s.execute(select(model.date, model.qty).where(
+            model.cabinet_id == cabinet_id, model.date.between(start, end),
+        )).all())
 
 
 def upsert_ozon_order_totals(s, cabinet_id: int, source: str, amounts: dict[date, Decimal]) -> None:

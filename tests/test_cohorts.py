@@ -3,7 +3,7 @@ from datetime import date
 import pandas as pd
 import pytest
 
-from pnl.cohorts import weekly_cohorts
+from pnl.cohorts import order_reconciliation, weekly_cohorts
 from pnl.engine import Data
 
 
@@ -149,3 +149,65 @@ def test_forecast_suppressed_when_finance_incomplete_and_missing_cost_suppresses
     assert week["missing_cost"] == 1
     assert pd.isna(week["forecast"])
     assert pd.isna(week["result"])
+
+
+def test_reconcile_buyer_orders_to_booked_and_pending_without_double_counting_returns():
+    day = date(2026, 12, 12)
+    d = _data([
+        (day, "multi", "A", 3, "delivered"),
+        (day, "reversal", "A", 1, "cancelled"),
+        (day, "cancel", "C", 1, "cancelled"),
+        (day, "new", "B", 1, "delivering"),
+    ], [
+        (day, "multi", "A", "sale", 2, 202),
+        (day, "reversal", "A", "sale", 1, 150),
+        (day, "reversal", "A", "return", -1, -150),
+    ])
+    d.orders["buyer_amount"] = [300, 150, 500, 60]
+    d.orders["amount"] = [900, 600, 1500, 180]
+    weeks = weekly_cohorts(d, 1, day, day, day, forecast_available=True, assume_all_kept=True)
+    row = weeks.iloc[0]
+    assert row["ordered"] == 6 and row["sold"] == 3 and row["returned"] == 1
+    assert row["cancelled_qty"] == 1 and row["cancelled_amount"] == 500
+    assert row["priced_qty"] == row["pending_qty"] == 2
+    assert row["unestimated_qty"] == 0 and row["profit_unestimated_qty"] == 2
+    assert row["revenue"] == 202 and row["forecast"] == 160
+    assert row["projected_revenue"] == 362 and pd.isna(row["forecast_result"])
+    bridge = order_reconciliation(weeks, 1020)
+    assert bridge["Сумма, ₽"].tolist() == [1020, 1010, 510, 350, 352, 202, 362]
+    assert bridge["Изменение, ₽"].sum() + 1020 == 362
+    assert d.orders["amount"].sum() == 3180
+
+    historical = weekly_cohorts(d, 1, day, day, day, forecast_available=True)
+    assert historical.iloc[0]["forecast"] == 100
+    assert historical.iloc[0]["unestimated_qty"] == 1
+    assert order_reconciliation(historical, None).iloc[-1, 2] == 302
+    blocked = weekly_cohorts(d, 1, day, day, day, forecast_available=False)
+    assert pd.isna(blocked.iloc[0]["forecast"])
+    assert order_reconciliation(blocked, None).iloc[-1, 2] == 202
+
+
+def test_buyer_price_uses_historical_probability_only_for_open_units_and_falls_back_to_sales():
+    day = date(2026, 12, 20)
+    old = date(2026, 11, 14)
+    d = _data([
+        (old, "history", "A", 10, "delivered"),
+        (day, "today", "A", 2, "delivering"),
+        (day, "no-price", "A", 1, "delivered"),
+    ], [(old, "history", "A", "sale", 8, 3200),
+        (day, "previous", "A", "sale", 1, 145)])
+    d.orders["buyer_amount"] = [2200, 180, None]
+    weeks = weekly_cohorts(d, 1, day, day, day, forecast_available=True)
+    assert weeks.iloc[0]["forecast"] == pytest.approx(180 * .8 + 145)
+    assert weeks.iloc[0]["unpriced_qty"] == 1
+    assert pd.isna(weeks.iloc[0]["buyer_amount"])
+    assert order_reconciliation(weeks, 400).empty
+
+
+def test_quantity_control_checks_each_day_and_only_selected_cabinet():
+    from dashboard.views.cohorts import _quantity_check
+
+    a, b = date(2026, 12, 18), date(2026, 12, 19)
+    orders = pd.DataFrame([(1, a, 139), (1, b, 143), (2, a, 1)], columns=["cabinet_id", "date", "qty"])
+    assert _quantity_check(orders, 1, a, b, {a: 140, b: 142}) == (282, [(a, 140, 139), (b, 142, 143)])
+    assert _quantity_check(orders, 1, a, b, {a: 139}) == (None, [])

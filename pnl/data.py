@@ -53,10 +53,10 @@ def load(date_from: date, date_to: date, cabinet_ids: list[int] | None = None) -
     camps = _frame(select(AdCampaign.cabinet_id, AdCampaign.campaign_id, AdCampaign.type, AdCampaign.name)
                    .where(AdCampaign.cabinet_id.in_(tax_ids)), ["cabinet_id", "campaign_id", "type"])
     orders = _frame(select(OrderLine.cabinet_id, OrderLine.date, OrderLine.sku, OrderLine.qty,
-                           OrderLine.amount, OrderLine.cancelled, OrderLine.status, OrderLine.posting)
+                           OrderLine.amount, OrderLine.buyer_amount, OrderLine.cancelled, OrderLine.status, OrderLine.posting)
                     .where(OrderLine.cabinet_id.in_(tax_ids), OrderLine.date >= start,
                            OrderLine.date <= date_to),
-                    ["cabinet_id", "date", "sku", "qty", "amount", "cancelled", "status", "posting"])
+                    ["cabinet_id", "date", "sku", "qty", "amount", "buyer_amount", "cancelled", "status", "posting"])
     # WB orders get their outcome from the realization reports, which come later than the order:
     # every sale and return by srid from the period start on, whatever the report date
     wb_ids = [int(i) for i in cabs[cabs["id"].isin(ids) & (cabs["marketplace"] == "wb")]["id"]]

@@ -77,3 +77,53 @@ def test_worker_progress_prevents_expiry_of_an_active_job(shops, monkeypatch):
     assert sync.connection().status == "running"
     monkeypatch.setattr(sync, "now_msk", lambda: start + timedelta(minutes=9))
     assert sync.connection().error == "expired"
+
+
+def test_order_sync_keeps_buyer_price_separate_and_handles_missing_optional_reports(shops, monkeypatch):
+    from pnl.data import load
+    from sync import runner, store
+
+    day = now_msk().date() - timedelta(days=1)
+
+    class Seller:
+        available = True
+
+        def postings(self, a, b):
+            return [{"posting_number": "p1", "status": "delivering", "in_process_at": f"{day}T08:00:00Z",
+                     "products": [{"sku": "7", "price": "250", "quantity": 2}]}]
+
+        def posting_reports(self, a, b):
+            if not self.available:
+                raise ValueError("unavailable")
+            return ["Номер отправления;SKU;Количество;Код валюты покупателя;Оплачено покупателем\n"
+                    "p1;7;2;RUB;100,01\n"]
+
+        def ordered_units(self, a, b):
+            if not self.available:
+                raise ValueError("unavailable")
+            return {day: 3}
+
+    seller = Seller()
+    monkeypatch.setattr(runner, "SellerClient", lambda *_: seller)
+    monkeypatch.setattr(runner, "ensure_entity", lambda *_: None)
+    monkeypatch.setattr(store, "unknown_skus", lambda *_: [])
+    with db.session() as s:
+        cab = s.get(Cabinet, shops[0])
+    store.save_ozon_order_totals(cab.id, "analytics", {day: Decimal("310")})
+    for available in [True, False]:
+        seller.available = available
+        runner.sync_ozon(cab, {"client_id": "test", "api_key": "test"}, day, day, ("orders",))
+        assert ozon_order_totals(shops, day, day) == {cab.id: (Decimal("310"), {"analytics"})}
+        assert store.ozon_order_units(cab.id, day, day) == {day: 3}
+        assert store.ozon_order_units(shops[1], day, day) == {}
+        orders = load(day, day, [cab.id]).orders
+        assert len(orders) == 1
+        assert orders.iloc[0]["amount"] == 500
+        assert orders.iloc[0]["buyer_amount"] == pytest.approx(200.02)
+
+    second = shops[1]
+    row = dict(date=day, posting="p1", sku="7", source_key="p1:7", qty=2, buyer_amount=Decimal("10.50"))
+    store.replace_ozon_orders(second, day, day, [row], {day: Decimal("10.50")})
+    store.replace_ozon_orders(second, day, day, [dict(row, qty=3)])
+    assert ozon_order_totals(shops, day, day) == {cab.id: (Decimal("310"), {"analytics"})}
+    assert load(day, day, [second]).orders.iloc[0]["buyer_amount"] is None

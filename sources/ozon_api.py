@@ -167,6 +167,23 @@ class SellerClient:
                 break
         return out
 
+    def ordered_units(self, date_from: date, date_to: date) -> dict[date, int]:
+        """One short, optional reconciliation request per sync, independent of prices."""
+        response = self.post("/v1/analytics/data", {
+            "date_from": date_from.isoformat(), "date_to": date_to.isoformat(),
+            "dimension": ["day"], "metrics": ["ordered_units"], "limit": 1000, "offset": 0,
+        }, retries=1)
+        units = {}
+        for row in response["result"]["data"]:
+            [dimension] = row["dimensions"]
+            day = date.fromisoformat(dimension["id"])
+            [qty] = row["metrics"]
+            if (not date_from <= day <= date_to or day in units or type(qty) not in (int, float)
+                    or qty < 0 or int(qty) != qty):
+                raise ValueError("Invalid daily Ozon order count")
+            units[day] = int(qty)
+        return units
+
     def posting_reports(self, date_from: date, date_to: date) -> list[str]:
         """CSV reports for both schemes, including the amount paid by the buyer."""
         filters = {

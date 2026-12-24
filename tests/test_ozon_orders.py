@@ -31,3 +31,38 @@ def test_postings_use_buyer_price_and_do_not_return_partial_days():
     assert posting_buyer_totals([fbo, fbs], orders, first, third) == {
         first: Decimal("290.49"), third: Decimal(0),
     }
+    assert [r.get("buyer_amount") for r in orders] == [Decimal("200.50"), None, Decimal("89.99")]
+
+
+def test_price_requires_full_line_match_even_when_the_rest_of_the_day_has_prices():
+    day = date(2026, 12, 3)
+    report = ("Номер отправления;SKU;Количество;Код валюты покупателя;Оплачено покупателем\n"
+              "p;1;2;RUB;15,20\np;2;1;RUB;101\nq;3;1;RUB;45\nq;3;1;BYN;33\n")
+    rows = [dict(date=day, posting=p, sku=s, qty=q) for p, s, q in [("p", "1", 2), ("p", "2", 3), ("q", "3", 1)]]
+    assert posting_buyer_totals([report], rows, day, day) == {}
+    assert [r.get("buyer_amount") for r in rows] == [Decimal("30.40"), None, None]
+
+
+def test_analytics_units_require_valid_days_and_preserve_explicit_zero(monkeypatch):
+    from sources.ozon_api import SellerClient
+
+    seller = SellerClient("test", "test")
+    day = date(2026, 12, 3)
+    row = {"dimensions": [{"id": day.isoformat()}], "metrics": [0]}
+    rows = [row]
+
+    def response(path, payload, retries):
+        assert path == "/v1/analytics/data"
+        assert payload["dimension"] == ["day"] and payload["metrics"] == ["ordered_units"]
+        return {"result": {"data": rows}}
+
+    monkeypatch.setattr(seller, "post", response)
+    assert seller.ordered_units(day, day) == {day: 0}
+    for bad in [-1, 1.5, True]:
+        row["metrics"] = [bad]
+        with pytest.raises(ValueError):
+            seller.ordered_units(day, day)
+    row["metrics"] = [5]
+    rows.append(row)
+    with pytest.raises(ValueError):
+        seller.ordered_units(day, day)
