@@ -258,7 +258,8 @@ def test_rare_products_scale_fees_use_own_cost_and_never_repeat_ads(category, le
         bridge = _profit_bridge(weeks).set_index("Показатель")
         assert bridge.loc["Реклама"].tolist() == [-100, 0, -100]
         assert bridge.at["Результат", "С прогнозом, ₽"] == pytest.approx(row["forecast_result"])
-        comparison = _week_comparison(weeks).set_index("Показатель")
+        comparison, changes = _week_comparison(weeks)
+        assert changes["Реклама"] == 0
         assert comparison.columns.tolist() == ["Сейчас", "Итого с прогнозом"]
         assert comparison.loc["Реклама"].tolist() == ["-100 ₽", "-100 ₽"]
         assert comparison.loc["Результат"].tolist() == ["-114 ₽", "76 ₽" if full else "36 ₽"]
@@ -274,7 +275,8 @@ def test_week_comparison_keeps_actual_ads_but_does_not_invent_a_missing_forecast
 
     d, day = _rare_product("sport")
     weeks, _ = cohort_report(d, 1, day, day, day, forecast_available=False)
-    comparison = _week_comparison(weeks).set_index("Показатель")
+    comparison, changes = _week_comparison(weeks)
+    assert changes.isna().all()
     assert comparison.loc["Реклама"].tolist() == ["-100 ₽", "—"]
     assert comparison.loc["Результат"].tolist() == ["-114 ₽", "—"]
     assert not _week_result_note(weeks.iloc[0])
@@ -287,6 +289,70 @@ def test_week_change_can_be_a_loss_and_is_only_shown_for_open_orders():
     assert "10 ₽ сейчас − 15 ₽ от открытых заказов = **-5 ₽" in _week_result_note(row)
     row["pending_qty"] = 0
     assert not _week_result_note(row)
+
+
+def _week_with_amounts(current, future):
+    revenue, services, cogs, ads = current
+    expected, fees, costs = future
+    return pd.DataFrame([dict(
+        revenue=revenue, services=services, cogs=cogs, ads=ads, missing_cost=0,
+        profit_forecast_revenue=expected, forecast_services=fees, forecast_cogs=costs,
+        result=sum(current), forecast_result=sum(current) + sum(future), pending_qty=1,
+    )])
+
+
+def test_week_rubles_reconcile_displayed_lines_without_changing_source_or_ads():
+    from dashboard.views.cohorts import _profit_bridge, _week_comparison, _week_result_note
+
+    week = _week_with_amounts((1299.93, -113.84, -1000, -416.03),
+                              (5100.0207, -552.55, -3560.135))
+    before = week.copy()
+    bridge = _profit_bridge(week)
+    comparison, changes = _week_comparison(week)
+    assert comparison["Сейчас"].tolist() == [
+        "1 300 ₽", "-114 ₽", "-1 000 ₽", "-416 ₽", "-230 ₽"
+    ]
+    assert comparison["Итого с прогнозом"].tolist() == [
+        "6 400 ₽", "-667 ₽", "-4 560 ₽", "-416 ₽", "757 ₽"
+    ]
+    assert changes.tolist() == [5100, -553, -3560, 0, 987]
+    assert "+ 987 ₽ от открытых заказов = **757 ₽" in _week_result_note(week.iloc[0])
+    assert week.equals(before) and _profit_bridge(week).equals(bridge)
+
+
+@pytest.mark.parametrize("current,future", [
+    ((10.49, -2.51, -2.51, -1.51), (2.02, -0.98, -0.98)),  # two rubles, then the opposite direction
+    ((10.51, -2.49, -2.49, -1.49), (0, 0, 0)),
+    ((0, 0, 0, -0.5), (1, 0, 0)),  # half-ruble tie, no fractional non-ad component
+    ((0.4, 0, 0, 0), (0.4, 0, 0)),  # rounded change differs from the difference of totals
+    ((2.17, 0.48, -9.32, -1.45), (8.95, 1.17, -2.19)),
+])
+def test_week_rubles_balance_both_columns_and_the_note(current, future):
+    from dashboard.common import rub
+    from dashboard.views.cohorts import _week_rubles, _week_result_note
+
+    week = _week_with_amounts(current, future)
+    display = _week_rubles(week)
+    now, projected = round(sum(current)), round(sum(current) + sum(future))
+    assert display.loc["Реклама"].tolist() == [round(current[-1])] * 2
+    assert display.loc["Результат"].tolist() == [now, projected]
+    assert display.iloc[:-1].sum().tolist() == [now, projected]
+    note = _week_result_note(week.iloc[0])
+    assert f"{rub(abs(projected - now))} от открытых заказов = **{rub(projected)}" in note
+
+
+def test_week_rubles_do_not_mask_a_real_difference_or_missing_cost():
+    from dashboard.views.cohorts import _week_rubles
+
+    week = _week_with_amounts((103.4, -5.4, -10, -3), (0, 0, 0))
+    week.loc[0, "result"] += 1
+    displayed = _week_rubles(week)
+    assert displayed["Сейчас"].tolist() == [103, -5, -10, -3, 86]
+    week.loc[0, "missing_cost"] = 1
+    week.loc[0, ["result", "forecast_result"]] = float("nan")
+    displayed = _week_rubles(week)
+    assert pd.isna(displayed.at["Себестоимость", "Сейчас"])
+    assert displayed["Итого с прогнозом"].isna().all()
 
 
 def test_category_precedes_cabinet_and_sku_precedes_category():
