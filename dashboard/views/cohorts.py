@@ -117,6 +117,13 @@ def _profit_bridge(weeks):
                         columns=["Показатель", "Уже учтено, ₽", "Ещё ожидается, ₽", "С прогнозом, ₽"])
 
 
+def _profit_comparison(bridge):
+    """Compare totals only. A change in profit is not a second profit figure."""
+    return bridge[["Показатель", "Уже учтено, ₽", "С прогнозом, ₽"]].rename(
+        columns={"Уже учтено, ₽": "Сейчас, ₽", "С прогнозом, ₽": "Итого с прогнозом, ₽"}
+    )
+
+
 def _money_table(frame):
     config = {
         col: st.column_config.NumberColumn(format="%.2f ₽") for col in frame if col.endswith(", ₽")
@@ -201,15 +208,15 @@ def _show_weeks(weeks: pd.DataFrame, start, end, through, cabinet_id, show_costs
         if complete and not lines.empty:
             details = _estimate_details(lines)
             source_qty = lines.groupby("service_source")["pending_qty"].sum()
-            st.caption(f"Реклама уже учтена в результате ({rub(weeks['ads'].sum())}). "
-                       "Дополнительные расходы на рекламу в прогнозе — 0 ₽.")
+            st.caption(f"В текущем результате и в прогнозе учтена одна и та же сумма рекламы "
+                       f"({rub(weeks['ads'].sum())}).")
             if missing:
                 reasons = details.groupby("В прогнозе прибыли")["Открыто, шт"].sum()
                 st.caption(" · ".join(f"{reason} — {num(qty)} шт." for reason, qty in reasons.items()
                                       if reason != "Учтено"))
             with st.expander("Как рассчитана прибыль по открытым заказам"):
                 if missing < pending:
-                    _money_table(profit)
+                    _money_table(_profit_comparison(profit))
                     profit_sheets.append(("Сверка прибыли", profit))
                 st.caption(f"Услуги Ozon оценены по SKU для {num(source_qty.get('sku', 0))} шт., "
                            f"по категории для {num(source_qty.get('category', 0))} шт., "
@@ -240,7 +247,7 @@ def _show_weeks(weeks: pd.DataFrame, start, end, through, cabinet_id, show_costs
         },
     )
     index = (event.selection.rows or [0])[0]
-    _week_details(weeks.iloc[index], show_costs)
+    _week_details(weeks.iloc[[index]], show_costs)
     if show_costs and weeks["missing_cost"].sum() > 0:
         st.caption("Результат за неделю появится, когда будет задана себестоимость всех её продаж и возвратов.")
     st.caption(MATCHING_NOTE)
@@ -267,32 +274,50 @@ def _show_weeks(weeks: pd.DataFrame, start, end, through, cabinet_id, show_costs
                        file_name=f"недели_заказа_{start:%Y%m%d}_{end:%Y%m%d}.xlsx", mime=MIME)
 
 
-def _week_details(row: pd.Series, show_costs: bool):
+def _week_comparison(week: pd.DataFrame):
+    comparison = _profit_comparison(_profit_bridge(week))
+    row = week.iloc[0]
+    if pd.isna(row["forecast_result"]):
+        comparison["Итого с прогнозом, ₽"] = float("nan")
+    for column in ("Сейчас, ₽", "Итого с прогнозом, ₽"):
+        comparison[column] = comparison[column].map(rub)
+    return comparison.rename(columns=lambda name: name.removesuffix(", ₽"))
+
+
+def _week_result_note(row):
+    """Show the effect of pending orders separately from the weekly total."""
+    current, total = row["result"], row["forecast_result"]
+    if pd.isna(current) or pd.isna(total) or not row["pending_qty"]:
+        return ""
+    change = total - current
+    sign = "+" if change >= 0 else "−"
+    # Independent rounding of the three amounts can leave a one-ruble difference.
+    equals = "=" if round(current) + round(change) == round(total) else "≈"
+    return (f"{rub(current)} сейчас {sign} {rub(abs(change))} от открытых заказов "
+            f"{equals} **{rub(total)} за неделю по прогнозу**")
+
+
+def _week_details(week: pd.DataFrame, show_costs: bool):
+    row = week.iloc[0]
     with st.expander(f"Разбор недели · {row['period']}", expanded=True):
         st.caption(
             f"В отправлениях {num(row['ordered'])} шт. · Отменено без продажи {num(row['cancelled_qty'])} шт. · "
             f"Доставлено без начислений {num(row['delivered_pending'])} шт. · В работе и доставке "
             f"{num(row['transit_pending'])} шт."
         )
-        st.write(f"Начислено {rub(row['revenue'])} · Ещё ожидается {rub(row['forecast'])} · "
+        st.write(f"Начисленная выручка {rub(row['revenue'])} · Ещё ожидаем выручку {rub(row['forecast'])} · "
                  f"Без прогноза выручки {num(row['unestimated_qty'])} шт.")
         if not show_costs:
             return
         if row["profit_unestimated_qty"] > 0:
             st.caption(f"Без прогноза результата {num(row['profit_unestimated_qty'])} шт.")
-        effect = (row["forecast_result"] - row["result"]
-                  if pd.notna(row["forecast_result"]) and pd.notna(row["result"]) else None)
-        values = [
-            ("Выручка в расчёте результата", row["revenue"], row["profit_forecast_revenue"]),
-            ("Услуги и корректировки Ozon", row["services"], row["forecast_services"]),
-            ("Себестоимость", row["cogs"] if row["missing_cost"] == 0 else None, row["forecast_cogs"]),
-            ("Реклама", row["ads"], 0 if pd.notna(row["forecast_result"]) else None),
-            ("Результат после рекламы", row["result"], effect),
-        ]
-        detail = pd.DataFrame([(label, rub(actual), rub(expected)) for label, actual, expected in values],
-                              columns=["Показатель", "Уже учтено", "Ещё ожидается"])
-        st.dataframe(detail, hide_index=True, width="stretch")
-        st.markdown(f"**Результат с оценкой {rub(row['forecast_result'])}**")
+        st.dataframe(_week_comparison(week), hide_index=True, width="stretch")
+        note = _week_result_note(row)
+        if note:
+            st.caption(f"По открытым заказам в расчёт прибыли входят выручка {rub(row['profit_forecast_revenue'])}, "
+                       f"услуги и корректировки Ozon {rub(row['forecast_services'])}, "
+                       f"себестоимость {rub(row['forecast_cogs'])}.")
+            st.markdown(note)
 
 
 def _quantity_check(orders, cabinet_id, start, end, daily):
