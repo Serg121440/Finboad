@@ -274,14 +274,49 @@ def _show_weeks(weeks: pd.DataFrame, start, end, through, cabinet_id, show_costs
                        file_name=f"недели_заказа_{start:%Y%m%d}_{end:%Y%m%d}.xlsx", mime=MIME)
 
 
-def _week_comparison(week: pd.DataFrame):
-    comparison = _profit_comparison(_profit_bridge(week))
+def _week_rubles(week: pd.DataFrame):
+    """Round only the display, keeping the weekly results and the fixed ad charge."""
+    exact = _profit_comparison(_profit_bridge(week)).set_index("Показатель")
+    exact = exact.rename(columns=lambda name: name.removesuffix(", ₽"))
     row = week.iloc[0]
+    exact.loc["Результат"] = [row["result"], row["forecast_result"]]
     if pd.isna(row["forecast_result"]):
-        comparison["Итого с прогнозом, ₽"] = float("nan")
-    for column in ("Сейчас, ₽", "Итого с прогнозом, ₽"):
-        comparison[column] = comparison[column].map(rub)
-    return comparison.rename(columns=lambda name: name.removesuffix(", ₽"))
+        exact["Итого с прогнозом"] = float("nan")
+
+    rounded = exact.round(0)
+    parts = [name for name in exact.index if name != "Результат"]
+    for column in exact:
+        # Never pass off a missing component or a real discrepancy as rounding.
+        if exact[column].isna().any():
+            continue
+        if abs(exact.loc[parts, column].sum() - exact.at["Результат", column]) > 0.005:
+            continue
+        gap = int(rounded.at["Результат", column] - rounded.loc[parts, column].sum())
+        if not gap:
+            continue
+        # Move the closest fractional amounts towards the total, including negative costs.
+        step = 1 if gap > 0 else -1
+        residuals = (exact[column] - rounded[column]) * step
+        candidates = [name for name in parts if name != "Реклама" and residuals[name] > 0]
+        for name in sorted(candidates, key=residuals.get, reverse=True)[:abs(gap)]:
+            rounded.at[name, column] += step
+            gap -= step
+        # A half-ruble tie on ads alone can leave no adjustable fractional item.
+        if gap:
+            rounded.loc["Округление", column] = gap
+    if "Округление" in rounded.index:
+        rounded.loc["Округление"] = rounded.loc["Округление"].fillna(0).where(exact.loc["Результат"].notna())
+        rounded = rounded.loc[parts + ["Округление", "Результат"]]
+    return rounded
+
+
+def _week_comparison(week: pd.DataFrame):
+    """Derive the breakdown of pending orders from the same displayed totals."""
+    amounts = _week_rubles(week)
+    changes = amounts["Итого с прогнозом"] - amounts["Сейчас"]
+    for column in amounts:
+        amounts[column] = amounts[column].map(rub)
+    return amounts, changes
 
 
 def _week_result_note(row):
@@ -289,12 +324,10 @@ def _week_result_note(row):
     current, total = row["result"], row["forecast_result"]
     if pd.isna(current) or pd.isna(total) or not row["pending_qty"]:
         return ""
-    change = total - current
+    change = round(float(total)) - round(float(current))
     sign = "+" if change >= 0 else "−"
-    # Independent rounding of the three amounts can leave a one-ruble difference.
-    equals = "=" if round(current) + round(change) == round(total) else "≈"
     return (f"{rub(current)} сейчас {sign} {rub(abs(change))} от открытых заказов "
-            f"{equals} **{rub(total)} за неделю по прогнозу**")
+            f"= **{rub(total)} за неделю по прогнозу**")
 
 
 def _week_details(week: pd.DataFrame, show_costs: bool):
@@ -305,18 +338,26 @@ def _week_details(week: pd.DataFrame, show_costs: bool):
             f"Доставлено без начислений {num(row['delivered_pending'])} шт. · В работе и доставке "
             f"{num(row['transit_pending'])} шт."
         )
-        st.write(f"Начисленная выручка {rub(row['revenue'])} · Ещё ожидаем выручку {rub(row['forecast'])} · "
+        revenue, forecast = rub(row["revenue"]), row["forecast"]
+        if show_costs:
+            comparison, changes = _week_comparison(week)
+            revenue = comparison.at["Выручка в расчёте прибыли", "Сейчас"]
+            if not row["profit_unestimated_qty"] and pd.notna(row["forecast_result"]):
+                forecast = changes["Выручка в расчёте прибыли"]
+        st.write(f"Начисленная выручка {revenue} · Ещё ожидаем выручку {rub(forecast)} · "
                  f"Без прогноза выручки {num(row['unestimated_qty'])} шт.")
         if not show_costs:
             return
         if row["profit_unestimated_qty"] > 0:
             st.caption(f"Без прогноза результата {num(row['profit_unestimated_qty'])} шт.")
-        st.dataframe(_week_comparison(week), hide_index=True, width="stretch")
+        st.dataframe(comparison.reset_index(), hide_index=True, width="stretch")
         note = _week_result_note(row)
         if note:
-            st.caption(f"По открытым заказам в расчёт прибыли входят выручка {rub(row['profit_forecast_revenue'])}, "
-                       f"услуги и корректировки Ozon {rub(row['forecast_services'])}, "
-                       f"себестоимость {rub(row['forecast_cogs'])}.")
+            rounding = changes.get("Округление", 0)
+            extra = f", округление {rub(rounding)}" if rounding else ""
+            st.caption(f"По открытым заказам в расчёт прибыли входят выручка {rub(changes['Выручка в расчёте прибыли'])}, "
+                       f"услуги и корректировки Ozon {rub(changes['Услуги и корректировки Ozon'])}, "
+                       f"себестоимость {rub(changes['Себестоимость'])}{extra}.")
             st.markdown(note)
 
 
