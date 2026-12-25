@@ -239,7 +239,7 @@ def _rare_product(category):
 
 @pytest.mark.parametrize("category,level", [("sport", "category"), ("toy", "cabinet_id"), ("", "cabinet_id")])
 def test_rare_products_scale_fees_use_own_cost_and_never_repeat_ads(category, level):
-    from dashboard.views.cohorts import _estimate_details, _profit_bridge
+    from dashboard.views.cohorts import _estimate_details, _profit_bridge, _week_comparison, _week_result_note
 
     d, day = _rare_product(category)
     for full, expected in [(False, 1.6), (True, 2)]:
@@ -258,10 +258,35 @@ def test_rare_products_scale_fees_use_own_cost_and_never_repeat_ads(category, le
         bridge = _profit_bridge(weeks).set_index("Показатель")
         assert bridge.loc["Реклама"].tolist() == [-100, 0, -100]
         assert bridge.at["Результат", "С прогнозом, ₽"] == pytest.approx(row["forecast_result"])
+        comparison = _week_comparison(weeks).set_index("Показатель")
+        assert comparison.columns.tolist() == ["Сейчас", "Итого с прогнозом"]
+        assert comparison.loc["Реклама"].tolist() == ["-100 ₽", "-100 ₽"]
+        assert comparison.loc["Результат"].tolist() == ["-114 ₽", "76 ₽" if full else "36 ₽"]
+        assert ("+ 190 ₽" if full else "+ 150 ₽") in _week_result_note(row)
         detail = _estimate_details(lines).iloc[0]
         assert detail["Артикул"] == "B" and detail["Открыто, шт"] == 2
         assert detail["Выкуп, %"] == (100 if full else 80)
         assert detail["Изменение результата, ₽"] == pytest.approx(row["forecast_result"] - row["result"])
+
+
+def test_week_comparison_keeps_actual_ads_but_does_not_invent_a_missing_forecast():
+    from dashboard.views.cohorts import _week_comparison, _week_result_note
+
+    d, day = _rare_product("sport")
+    weeks, _ = cohort_report(d, 1, day, day, day, forecast_available=False)
+    comparison = _week_comparison(weeks).set_index("Показатель")
+    assert comparison.loc["Реклама"].tolist() == ["-100 ₽", "—"]
+    assert comparison.loc["Результат"].tolist() == ["-114 ₽", "—"]
+    assert not _week_result_note(weeks.iloc[0])
+
+
+def test_week_change_can_be_a_loss_and_is_only_shown_for_open_orders():
+    from dashboard.views.cohorts import _week_result_note
+
+    row = pd.Series(dict(result=10, forecast_result=-5, pending_qty=1))
+    assert "10 ₽ сейчас − 15 ₽ от открытых заказов = **-5 ₽" in _week_result_note(row)
+    row["pending_qty"] = 0
+    assert not _week_result_note(row)
 
 
 def test_category_precedes_cabinet_and_sku_precedes_category():
