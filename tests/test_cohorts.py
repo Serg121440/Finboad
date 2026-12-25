@@ -3,7 +3,7 @@ from datetime import date
 import pandas as pd
 import pytest
 
-from pnl.cohorts import order_reconciliation, weekly_cohorts
+from pnl.cohorts import cohort_report, order_reconciliation, weekly_cohorts
 from pnl.engine import Data
 
 
@@ -211,3 +211,92 @@ def test_quantity_control_checks_each_day_and_only_selected_cabinet():
     orders = pd.DataFrame([(1, a, 139), (1, b, 143), (2, a, 1)], columns=["cabinet_id", "date", "qty"])
     assert _quantity_check(orders, 1, a, b, {a: 140, b: 142}) == (282, [(a, 140, 139), (b, 142, 143)])
     assert _quantity_check(orders, 1, a, b, {a: 139}) == (None, [])
+
+
+def _rare_product(category):
+    old, booked, day = date(2026, 12, 1), date(2026, 12, 4), date(2026, 12, 23)
+    d = _data([
+        (old, "kept", "A", 8, "delivered"),
+        (old, "cancel", "A", 2, "cancelled"),
+        (day, "new", "B", 2, "delivering"),
+    ], [
+        (booked, "kept", "A", "sale", 8, 800),
+        (booked, "kept", "A", "commission", 0, -80),
+        (booked, "kept", "A", "logistics", 0, -64),
+        (booked, "kept", "A", "acquiring", 0, -16),
+        (booked, "kept", "A", "service_discount", 0, 40),
+        (day, "new", "B", "logistics", 0, -6),
+        (day, "new", "B", "acquiring", 0, -8),
+        (day, "new", "B", "ads_mp", 0, -25),
+        (day, "campaign", None, "ads_mp", 0, -75),
+    ])
+    d.orders["buyer_amount"] = [800, 200, 400]
+    d.products["category"] = "sport"
+    d.products.loc[1] = [1, "B", "B", category]
+    d.cogs.loc[1] = ["B", 1, old, 90]
+    return d, day
+
+
+@pytest.mark.parametrize("category,level", [("sport", "category"), ("toy", "cabinet_id"), ("", "cabinet_id")])
+def test_rare_products_scale_fees_use_own_cost_and_never_repeat_ads(category, level):
+    from dashboard.views.cohorts import _estimate_details, _profit_bridge
+
+    d, day = _rare_product(category)
+    for full, expected in [(False, 1.6), (True, 2)]:
+        weeks, lines = cohort_report(d, 1, day, day, day, forecast_available=True, assume_all_kept=full)
+        row, item = weeks.iloc[0], lines.iloc[0]
+        assert item["buyout_source"] == ("full" if full else level)
+        assert item["service_source"] == level
+        assert item["future_commission"] == pytest.approx(-20 * expected)
+        assert item["future_adjustment"] == pytest.approx(10 * expected)
+        assert item["future_delivery"] == -10
+        assert item["future_acquiring"] == 0
+        assert row["ads"] == -100 and row["result"] == -114
+        assert row["profit_unestimated_qty"] == row["unestimated_qty"] == 0
+        assert row["forecast_cogs"] == pytest.approx(-90 * expected)
+        assert row["forecast_result"] == pytest.approx(-114 + expected * 100 - 10)
+        bridge = _profit_bridge(weeks).set_index("Показатель")
+        assert bridge.loc["Реклама"].tolist() == [-100, 0, -100]
+        assert bridge.at["Результат", "С прогнозом, ₽"] == pytest.approx(row["forecast_result"])
+        detail = _estimate_details(lines).iloc[0]
+        assert detail["Артикул"] == "B" and detail["Открыто, шт"] == 2
+        assert detail["Выкуп, %"] == (100 if full else 80)
+        assert detail["Изменение результата, ₽"] == pytest.approx(row["forecast_result"] - row["result"])
+
+
+def test_category_precedes_cabinet_and_sku_precedes_category():
+    d, day = _rare_product("sport")
+    d.products.loc[2] = [1, "C", "C", "toy"]
+    d.orders.loc[3] = [date(2026, 12, 1), "different", "C", 10, "delivered", 1, False, 1000]
+    d.ledger.loc[10] = [date(2026, 12, 4), "different", "C", "sale", 10, 1000, 1]
+    d.ledger.loc[11] = [date(2026, 12, 4), "different", "C", "commission", 0, -500, 1]
+    _, lines = cohort_report(d, 1, day, day, day, forecast_available=True)
+    assert lines.iloc[0]["forecast"] == pytest.approx(320)
+    assert lines.iloc[0]["future_commission"] == pytest.approx(-32)
+    d.products.loc[2, "category"] = "sport"
+    d.orders.loc[2, "sku"] = "A"
+    _, lines = cohort_report(d, 1, day, day, day, forecast_available=True)
+    assert lines.iloc[0]["service_source"] == lines.iloc[0]["buyout_source"] == "sku"
+    assert lines.iloc[0]["future_commission"] == pytest.approx(-16)
+
+
+def test_never_borrow_other_cabinet_or_tariff_period_or_invent_cost():
+    from dashboard.views.cohorts import _estimate_details
+
+    d, day = _rare_product("sport")
+    d.orders.loc[:1, "cabinet_id"] = 2
+    d.ledger.loc[:4, "cabinet_id"] = 2
+    w, _ = cohort_report(d, 1, day, day, day, forecast_available=True)
+    assert w.iloc[0]["unestimated_qty"] == 2 and pd.isna(w.iloc[0]["forecast_result"])
+    d, day = _rare_product("sport")
+    d.orders.loc[:1, "date"] = date(2026, 11, 30)
+    w, lines = cohort_report(d, 1, day, day, day, forecast_available=True)
+    assert w.iloc[0]["profit_unestimated_qty"] == 2 and pd.isna(w.iloc[0]["forecast_result"])
+    assert _estimate_details(lines).iloc[0]["В прогнозе прибыли"] == "Нет истории услуг"
+    d, day = _rare_product("sport")
+    d.cogs.loc[1, "cabinet_id"] = 2
+    w, lines = cohort_report(d, 1, day, day, day, forecast_available=True)
+    assert w.iloc[0]["forecast"] == 320 and pd.isna(w.iloc[0]["forecast_result"])
+    assert _estimate_details(lines).iloc[0]["В прогнозе прибыли"] == "Нет себестоимости"
+    w, lines = cohort_report(d, 1, day, day, day, forecast_available=False)
+    assert lines.empty and pd.isna(w.iloc[0]["forecast_result"])

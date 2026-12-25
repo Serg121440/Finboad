@@ -12,6 +12,7 @@ MATURITY_DAYS = 14
 MIN_ORDER_SAMPLE = 10
 MIN_COST_SAMPLE = 3
 KEY = ["posting", "sku"]
+LEVELS = ("sku", "category", "cabinet_id")
 OZON_NEW_PRICES = date(2026, 12, 1)
 SERVICE_GROUPS = {
     "commission": "commission", "stars": "commission", "acquiring": "acquiring",
@@ -60,13 +61,20 @@ def order_reconciliation(weeks: pd.DataFrame, ordered_amount: float | None) -> p
 def _forecast(orders, sales, through, history_from, assume_all_kept: bool):
     """Use a known order price in the new scheme, otherwise recent booked sales."""
     transit = orders["outcome"] == "transit"
+    source = pd.Series("", index=orders.index)
     if assume_all_kept:
         chance = pd.Series(1.0, index=orders.index).where(transit)
+        source.loc[transit] = "full"
     else:
-        mature = orders[orders["date"].between(history_from, through - timedelta(days=21))]
-        stats = mature.groupby("sku")[["qty", "kept"]].sum()
-        rates = (stats["kept"] / stats["qty"]).where(stats["qty"] >= MIN_ORDER_SAMPLE)
-        chance = orders["sku"].map(rates).where(transit)
+        mature = orders[orders["known_order"] & orders["date"].between(history_from, through - timedelta(days=21))]
+        chance = pd.Series(float("nan"), index=orders.index)
+        for level in LEVELS:
+            stats = mature.groupby(level)[["qty", "kept"]].sum()
+            rates = (stats["kept"] / stats["qty"]).where(stats["qty"] >= MIN_ORDER_SAMPLE)
+            rate = orders[level].map(rates)
+            use = transit & chance.isna() & rate.notna()
+            chance.loc[use] = rate[use]
+            source.loc[use] = level
 
     price_from = through - timedelta(days=29)
     if through >= OZON_NEW_PRICES:
@@ -76,12 +84,44 @@ def _forecast(orders, sales, through, history_from, assume_all_kept: bool):
     prices = values["amount"] / values["qty"]
 
     chance = chance.mask(orders["outcome"] == "delivered", 1.0)
+    source.loc[orders["outcome"] == "delivered"] = "delivered"
     chance = chance.where(orders["date"] >= through - timedelta(days=45))
     expected_qty = orders["pending_qty"] * chance
     unit_price = orders["buyer_amount"] / orders["qty"]
     use_buyer = orders["new_scheme"] & unit_price.gt(0)
     price = unit_price.where(use_buyer, orders["sku"].map(prices))
-    return expected_qty, expected_qty * price, use_buyer
+    return expected_qty, expected_qty * price, use_buyer, price, source.where(chance.notna(), "")
+
+
+def _service_plan(sample, open_orders):
+    """Keep SKU unit rates. Scale pooled percentage fees to the pending item's own price."""
+    plan = open_orders.copy()
+    plan[SERVICE_COLUMNS] = float("nan")
+    plan["service_source"] = ""
+    for level in LEVELS:
+        missing = plan["service_source"].eq("")
+        if not missing.any():
+            break
+        keys = [level, "new_scheme"]
+        stats = sample.groupby(keys)[["qty", "kept", "gross_sales", *SERVICE_COLUMNS]].sum()
+        stats = stats[(stats["kept"] >= MIN_COST_SAMPLE) & (stats[SERVICE_COLUMNS].abs().sum(axis=1) > 0)]
+        if stats.empty:
+            continue
+        rates = stats[SERVICE_COLUMNS].div(stats["kept"], axis=0)
+        for service in ("delivery", "acquiring"):
+            rates[service] = stats[service] / stats["qty"]
+        if level != "sku":
+            rates["base_price"] = stats["gross_sales"].where(stats["gross_sales"] > 0) / stats["qty"]
+        candidates = plan.loc[missing, keys + ["unit_price"]].join(rates, on=keys)
+        if level != "sku":
+            # Delivery is per item. Commission, adjustments and acquiring depend on price.
+            scale = candidates["unit_price"] / candidates["base_price"]
+            for service in ("commission", "adjustment", "acquiring"):
+                candidates[service] *= scale
+        valid = candidates[SERVICE_COLUMNS].dropna()
+        plan.loc[valid.index, SERVICE_COLUMNS] = valid
+        plan.loc[valid.index, "service_source"] = level
+    return plan
 
 
 def _forecast_costs(d, orders, open_orders, matched, sales, articles, through, history_from):
@@ -91,7 +131,9 @@ def _forecast_costs(d, orders, open_orders, matched, sales, articles, through, h
     booked = paid.groupby([*KEY, "group"])["amount"].sum().unstack()
     booked = booked.reindex(columns=SERVICE_COLUMNS, fill_value=0).fillna(0)
 
-    sale_dates = sales[sales["sold"] > 0].groupby(KEY)["date"].agg(first="min", last="max")
+    sale_dates = sales[sales["sold"] > 0].groupby(KEY).agg(
+        first=("date", "min"), last=("date", "max"), gross_sales=("amount", "sum"),
+    )
     sample = orders.join(sale_dates, on=KEY).join(booked, on=KEY).dropna(subset=["first", "last"])
     sample = sample[
         (sample["sold"] >= sample["qty"])
@@ -99,12 +141,7 @@ def _forecast_costs(d, orders, open_orders, matched, sales, articles, through, h
         & (sample["first"] >= through - timedelta(days=29))
         & (sample["last"] <= through - timedelta(days=2))
     ]
-    stats = sample.groupby(["sku", "new_scheme"])[["qty", "kept", *SERVICE_COLUMNS]].sum()
-    stats = stats[(stats["kept"] >= MIN_COST_SAMPLE) & (stats[SERVICE_COLUMNS].abs().sum(axis=1) > 0)]
-    rates = stats[SERVICE_COLUMNS].div(stats["kept"], axis=0)
-    rates[["delivery", "acquiring"]] = stats[["delivery", "acquiring"]].div(stats["qty"], axis=0)
-
-    plan = open_orders.join(rates, on=["sku", "new_scheme"])
+    plan = _service_plan(sample, open_orders)
     charged = booked.reindex(pd.MultiIndex.from_frame(plan[KEY])).fillna(0)
     charged.index = plan.index
     # Delivery and payment can cost money even on orders that will not be kept.
@@ -131,19 +168,27 @@ def _forecast_costs(d, orders, open_orders, matched, sales, articles, through, h
     cogs = costed["cogs"].where(costed["has_cost"] | costed["qty"].eq(0))
     services = remaining.sum(axis=1, min_count=len(SERVICE_COLUMNS))
     valid = plan["forecast"].notna() & services.notna() & cogs.notna()
-    return pd.DataFrame({
+    estimates = pd.DataFrame({
         "profit_forecast_revenue": plan["forecast"],
         "forecast_services": services,
         "forecast_cogs": cogs,
     }).where(valid, axis=0)
+    estimates["service_source"] = plan["service_source"]
+    estimates["cost_missing"] = cogs.isna() & plan["forecast"].notna()
+    estimates["article"] = units.set_index("_order_row")["article"]
+    return estimates.join(remaining.add_prefix("future_").where(valid, axis=0))
 
 
-def weekly_cohorts(d: Data, cabinet_id: int, date_from: date, date_to: date, through: date,
-                   *, forecast_available: bool, history_from: date | None = None,
-                   assume_all_kept: bool = False) -> pd.DataFrame:
-    """One row per order week, including later accruals through the observation date."""
+def cohort_report(d: Data, cabinet_id: int, date_from: date, date_to: date, through: date,
+                  *, forecast_available: bool, history_from: date | None = None,
+                  assume_all_kept: bool = False) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Weekly results and the exact open lines used to explain estimates for one cabinet."""
     orders = d.orders[d.orders["cabinet_id"] == cabinet_id].copy()
     orders = orders[(orders["qty"] > 0) & (orders["date"] <= through)]
+    products = d.products[d.products["cabinet_id"] == cabinet_id]
+    articles = products[["sku", "article"]]
+    categories = products.reindex(columns=["sku", "category"]).set_index("sku")["category"]
+    orders["category"] = orders["sku"].map(categories).replace("", None)
     orders["outcome"] = order_outcome(orders)
     orders["week"] = _week(orders["date"])
     orders["new_scheme"] = orders["date"] >= OZON_NEW_PRICES
@@ -175,10 +220,12 @@ def weekly_cohorts(d: Data, cabinet_id: int, date_from: date, date_to: date, thr
     orders["cancelled_qty"] = remaining - orders["pending_qty"]
     history_from = history_from or through - timedelta(days=HISTORY_DAYS)
     if forecast_available:
-        expected_qty, forecast, use_buyer = _forecast(
+        expected_qty, forecast, use_buyer, price, buyout_source = _forecast(
             orders, finance[finance["category"] == "sale"], through, history_from, assume_all_kept,
         )
         orders["expected_qty"] = expected_qty.where(orders["known_order"])
+        orders["unit_price"] = price
+        orders["buyout_source"] = buyout_source
         orders["forecast"] = forecast.where(orders["known_order"])
         orders["priced_qty"] = orders["pending_qty"].where(use_buyer & orders["forecast"].notna(), 0)
     else:
@@ -193,13 +240,14 @@ def weekly_cohorts(d: Data, cabinet_id: int, date_from: date, date_to: date, thr
     chosen["open_amount"] = price * chosen["pending_qty"]
     chosen["unestimated_amount"] = price * chosen["unestimated_qty"]
     chosen["unpriced_qty"] = chosen["qty"].where(price.isna(), 0)
-    articles = d.products.loc[d.products["cabinet_id"] == cabinet_id, ["sku", "article"]]
     open_orders = chosen[chosen["pending_qty"] > 0]
+    details = pd.DataFrame()
     chosen[FORECAST_COLUMNS] = 0.0
     chosen.loc[open_orders.index, FORECAST_COLUMNS] = float("nan")
     if forecast_available and not open_orders.empty:
         estimates = _forecast_costs(d, orders, open_orders, matched, sales, articles, through, history_from)
-        chosen.loc[estimates.index, FORECAST_COLUMNS] = estimates
+        chosen.loc[estimates.index, FORECAST_COLUMNS] = estimates[FORECAST_COLUMNS]
+        details = open_orders[["sku", "pending_qty", "expected_qty", "buyout_source", "forecast"]].join(estimates)
     chosen["profit_unestimated_qty"] = chosen["pending_qty"].where(chosen["profit_forecast_revenue"].isna(), 0)
     weekly = chosen.groupby("week")[[
         "qty", "cancelled_qty", "sold", "returned", "pending_qty", "delivered_pending",
@@ -238,7 +286,7 @@ def weekly_cohorts(d: Data, cabinet_id: int, date_from: date, date_to: date, thr
     # Keep weeks with ad spend even if they had no orders.
     weekly = weekly.join(ad_cost, how="outer").join(actual).join(services)
     if weekly.empty:
-        return weekly.reset_index()
+        return weekly.reset_index(), details
     for col in ("ordered", "cancelled_qty", "sold", "returned", "pending_qty", "delivered_pending",
                 "transit_pending", "unestimated_qty", "profit_unestimated_qty", "revenue", "services",
                 "ads", "cogs", "missing_cost", "priced_qty", "unpriced_qty", "refund_amount", *BUYER_COLUMNS):
@@ -257,4 +305,9 @@ def weekly_cohorts(d: Data, cabinet_id: int, date_from: date, date_to: date, thr
     weekly["drr"] = -100 * weekly["ads"] / denominator
     last_order_day = pd.Series(weekly.index + timedelta(days=6), index=weekly.index).clip(upper=date_to)
     weekly["is_open"] = (last_order_day > through - timedelta(days=MATURITY_DAYS)) | (weekly["pending_qty"] > 0)
-    return weekly.sort_index(ascending=False).reset_index()
+    return weekly.sort_index(ascending=False).reset_index(), details
+
+
+def weekly_cohorts(*args, **kwargs) -> pd.DataFrame:
+    """Weekly summary for callers that do not need the per-order breakdown."""
+    return cohort_report(*args, **kwargs)[0]
